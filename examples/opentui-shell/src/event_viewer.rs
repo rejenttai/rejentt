@@ -340,7 +340,8 @@ fn styled_diff_text(text: &str) -> Vec<Span<'static>> {
         } else {
             spans.push(Span::raw(line.to_owned()));
         }
-        if in_diff && (marker.starts_with("~~~") || marker.starts_with("```"))
+        if in_diff
+            && (marker.starts_with("~~~") || marker.starts_with("```"))
             && !marker.starts_with("~~~diff")
             && !marker.starts_with("```diff")
         {

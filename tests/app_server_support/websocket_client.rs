@@ -269,10 +269,14 @@ pub(super) const SESSION: &str = "rejentt.session-rpc.v1";
 #[cfg(unix)]
 pub(super) const LIVE: &str = "rejentt.live-events.v1";
 #[cfg(unix)]
+pub(super) const LIVE_V2: &str = "rejentt.live-events.v2";
+#[cfg(unix)]
 pub(super) const APPROVAL: &str = "rejentt.approval.v1";
 pub(super) const SUPERVISED: &str = "rejentt.supervised-local-session.v1";
 #[cfg(unix)]
 pub(super) const HISTORY: &str = "rejentt.task-history.v1";
+#[cfg(unix)]
+pub(super) const HISTORY_V2: &str = "rejentt.task-history.v2";
 
 #[cfg(unix)]
 pub(super) fn initialized(address: SocketAddr, token: &str, optional: &[&str]) -> Peer {

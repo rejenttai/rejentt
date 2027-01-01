@@ -18,9 +18,9 @@ pub const MAX_TASK_SESSION_CHECKPOINT_BYTES: usize = 1024 * 1024;
 const CHAT_CHECKPOINT_MAGIC: &[u8] = b"REJENTT_CHAT_V1\n";
 const MAX_CHAT_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
-const TASK_SESSION_CHECKPOINT_VERSION: u32 = 4;
+const TASK_SESSION_CHECKPOINT_VERSION: u32 = 5;
 const MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION: u32 = 1;
-const CHAT_CHECKPOINT_VERSION: u32 = 4;
+const CHAT_CHECKPOINT_VERSION: u32 = 5;
 const MIN_SUPPORTED_CHAT_CHECKPOINT_VERSION: u32 = 3;
 
 /// A checkpoint could not be exported or did not describe a valid restorable session.

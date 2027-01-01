@@ -1,4 +1,6 @@
-use super::events::{StreamEnvelope, STREAM_ENVELOPE_VERSION};
+use super::events::{
+    StreamEnvelope, MIN_SUPPORTED_STREAM_ENVELOPE_VERSION, STREAM_ENVELOPE_VERSION,
+};
 use std::fmt;
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
@@ -125,8 +127,13 @@ impl<R: BufRead> JsonlEventReader<R> {
         }
         let event: StreamEnvelope = serde_json::from_slice(&self.frame)
             .map_err(|_| JsonlEventReadError::InvalidEnvelope)?;
-        if event.version != STREAM_ENVELOPE_VERSION {
+        if !(MIN_SUPPORTED_STREAM_ENVELOPE_VERSION..=STREAM_ENVELOPE_VERSION)
+            .contains(&event.version)
+        {
             return Err(JsonlEventReadError::UnsupportedVersion);
+        }
+        if event.version == MIN_SUPPORTED_STREAM_ENVELOPE_VERSION && event.requires_v2() {
+            return Err(JsonlEventReadError::InvalidEnvelope);
         }
         if event.sequence != self.next_sequence {
             return Err(JsonlEventReadError::UnexpectedSequence);
@@ -204,7 +211,7 @@ mod tests {
     fn rejects_truncated_malformed_wrong_version_and_sequence_without_exposing_payload() {
         let valid = sample();
         let one = valid.split_inclusive(|byte| *byte == b'\n').next().unwrap();
-        let bad_version = String::from_utf8_lossy(one).replace("\"version\":1", "\"version\":2");
+        let bad_version = String::from_utf8_lossy(one).replace("\"version\":2", "\"version\":3");
         let gap = String::from_utf8_lossy(one).replace("\"sequence\":1", "\"sequence\":7");
         let budget = NonZeroUsize::new(1024).unwrap();
         assert!(matches!(
@@ -230,6 +237,73 @@ mod tests {
         assert!(matches!(
             reader.next_event(),
             Err(JsonlEventReadError::UnexpectedSequence)
+        ));
+    }
+
+    #[test]
+    fn reads_v1_and_v2_events_but_rejects_v2_values_under_v1() {
+        let budget = NonZeroUsize::new(2048).unwrap();
+        let v1 = serde_json::json!({
+            "version": 1,
+            "sequence": 1,
+            "type": "text_delta",
+            "item_id": "reply",
+            "text": "legacy"
+        });
+        let v2 = serde_json::json!({
+            "version": 2,
+            "sequence": 1,
+            "type": "task_tool_progress",
+            "session_id": "session",
+            "task_id": "task",
+            "turn_id": "turn",
+            "invocation_id": "invocation",
+            "operation": "ask_user",
+            "phase": "awaiting_user",
+            "elapsed_ms": 4
+        });
+        for value in [v1, v2] {
+            let mut line = serde_json::to_vec(&value).unwrap();
+            line.push(b'\n');
+            assert!(JsonlEventReader::new(line.as_slice(), budget)
+                .next_event()
+                .unwrap()
+                .is_some());
+        }
+
+        let mislabeled = serde_json::json!({
+            "version": 1,
+            "sequence": 1,
+            "type": "task_tool_progress",
+            "session_id": "session",
+            "task_id": "task",
+            "turn_id": "turn",
+            "invocation_id": "invocation",
+            "operation": "ask_user",
+            "phase": "awaiting_user",
+            "elapsed_ms": 4
+        });
+        let mut line = serde_json::to_vec(&mislabeled).unwrap();
+        line.push(b'\n');
+        assert!(matches!(
+            JsonlEventReader::new(line.as_slice(), budget).next_event(),
+            Err(JsonlEventReadError::InvalidEnvelope)
+        ));
+
+        let activity = serde_json::json!({
+            "version": 1,
+            "sequence": 1,
+            "type": "task_activity_recorded",
+            "task_id": "task",
+            "turn_id": "turn",
+            "activity_position": 1,
+            "kind": "agent_question"
+        });
+        let mut line = serde_json::to_vec(&activity).unwrap();
+        line.push(b'\n');
+        assert!(matches!(
+            JsonlEventReader::new(line.as_slice(), budget).next_event(),
+            Err(JsonlEventReadError::InvalidEnvelope)
         ));
     }
     struct AvailableSource<'a> {

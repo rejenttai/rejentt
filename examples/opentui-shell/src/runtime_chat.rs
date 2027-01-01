@@ -836,10 +836,7 @@ impl Chat {
                 match result {
                     DialogResult::ActivateSelection
                     | DialogResult::Submitted(_)
-                    | DialogResult::Acknowledged =>
-                    {
-                        chat.activate_menu(app)
-                    }
+                    | DialogResult::Acknowledged => chat.activate_menu(app),
                     DialogResult::Cancelled => chat.back_or_close_menu(app),
                     DialogResult::Dismissed => chat.close_menu(app),
                 }
@@ -960,7 +957,8 @@ impl Chat {
                     } else if key.matches("up") || key.matches("down") {
                         cx.prevent_default();
                         cx.stop_propagation();
-                        chat.menu.move_question_option(cx.app(), key.matches("down"));
+                        chat.menu
+                            .move_question_option(cx.app(), key.matches("down"));
                     } else if key.matches("pageup") || key.matches("pagedown") {
                         cx.prevent_default();
                         cx.stop_propagation();
@@ -1959,36 +1957,35 @@ impl Chat {
                             }
                         }
                     };
-                let ask_user: &mut TuiAgentQuestionPrompt<'_> =
-                    &mut |task_id, turn_id, request| {
+                let ask_user: &mut TuiAgentQuestionPrompt<'_> = &mut |task_id, turn_id, request| {
+                    if worker_control.requested() {
+                        return AgentQuestionResponse::Cancelled;
+                    }
+                    let (response, reply) = mpsc::sync_channel(1);
+                    if tx
+                        .send(Update::Question {
+                            task_id: task_id.to_string(),
+                            turn_id: turn_id.to_string(),
+                            request: request.clone(),
+                            response,
+                        })
+                        .is_err()
+                    {
+                        return AgentQuestionResponse::Cancelled;
+                    }
+                    loop {
                         if worker_control.requested() {
                             return AgentQuestionResponse::Cancelled;
                         }
-                        let (response, reply) = mpsc::sync_channel(1);
-                        if tx
-                            .send(Update::Question {
-                                task_id: task_id.to_string(),
-                                turn_id: turn_id.to_string(),
-                                request: request.clone(),
-                                response,
-                            })
-                            .is_err()
-                        {
-                            return AgentQuestionResponse::Cancelled;
-                        }
-                        loop {
-                            if worker_control.requested() {
-                                return AgentQuestionResponse::Cancelled;
-                            }
-                            match reply.recv_timeout(TICK) {
-                                Ok(answer) => return answer,
-                                Err(RecvTimeoutError::Timeout) => {}
-                                Err(RecvTimeoutError::Disconnected) => {
-                                    return AgentQuestionResponse::Cancelled
-                                }
+                        match reply.recv_timeout(TICK) {
+                            Ok(answer) => return answer,
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => {
+                                return AgentQuestionResponse::Cancelled
                             }
                         }
-                    };
+                    }
+                };
                 let result = worker_thread_chat
                     .lock()
                     .map_err(|_| io::Error::other("chat session lock unavailable"))
@@ -2082,18 +2079,18 @@ impl Chat {
         if self.question.is_some() {
             self.complete_question(app, AgentQuestionResponse::Cancelled);
         }
-            self.shell.status.start(app);
-            self.shell.status.update(app, "Cancelling", false);
-            let prefix = if before_start {
-                "Cancellation requested… · "
-            } else {
-                ""
-            };
-            self.shell.status.notice(
-                app,
-                crate::RejenttDark::shortcut(prefix, "Ctrl+C", " to exit"),
-            );
-            self.shell.resize(app.size().0, app.size().1);
+        self.shell.status.start(app);
+        self.shell.status.update(app, "Cancelling", false);
+        let prefix = if before_start {
+            "Cancellation requested… · "
+        } else {
+            ""
+        };
+        self.shell.status.notice(
+            app,
+            crate::RejenttDark::shortcut(prefix, "Ctrl+C", " to exit"),
+        );
+        self.shell.resize(app.size().0, app.size().1);
     }
 
     fn drain(&mut self, app: &App) {
@@ -2121,7 +2118,7 @@ impl Chat {
             }
             match running.rx.try_recv() {
                 Ok(Update::Event(envelope, received_at)) => {
-                    if envelope.version != 1
+                    if !matches!(envelope.version, 1 | 2)
                         || envelope.sequence <= running.projection.last_sequence
                     {
                         continue;

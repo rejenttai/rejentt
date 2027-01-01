@@ -7,11 +7,11 @@ use crate::{
     Shell,
 };
 use opentui::prelude::*;
+use rejentt::agent_loop::{AgentQuestionRequest, AgentQuestionResponse};
 use rejentt::cli::{
     configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiReasoning,
     TuiWorkMode, TuiWorkspacePermission,
 };
-use rejentt::agent_loop::{AgentQuestionRequest, AgentQuestionResponse};
 use rejentt::frontend::{
     configured_models::SessionModelGroup,
     provider_directory::{
@@ -33,8 +33,7 @@ const FULL_NOTICE_ROWS: u16 = 5;
 // OpenTUI Input.max_length counts UTF-16 code units. A BMP scalar can use
 // three UTF-8 bytes for one unit, so this cap keeps every accepted answer
 // within the shared byte budget.
-const MAX_AGENT_QUESTION_INPUT_UNITS: usize =
-    rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES / 3;
+const MAX_AGENT_QUESTION_INPUT_UNITS: usize = rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES / 3;
 const FULL_NOTICE: &str = "Full runs without a sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
 
 fn menu_hints_fit(cols: u16, rows: u16) -> bool {
@@ -60,7 +59,10 @@ fn safe_question_text(text: &str) -> String {
                             | '\u{2028}'..='\u{202e}'
                             | '\u{2066}'..='\u{2069}'
                             | '\u{feff}'
-                    ) => None,
+                    ) =>
+            {
+                None
+            }
             character => Some(character),
         })
         .collect()
@@ -453,7 +455,7 @@ impl Browser {
     // Render real category headings separately from selectable rows. Use
     // OpenTUI's retained widgets, layout, mouse dispatch and scroll clipping.
     fn filter(state: &Rc<RefCell<Self>>, app: &App, query: &str, list: &ScrollBox, content: &View) {
-        let needle = query.trim().to_ascii_lowercase();
+        let needle = query.trim().to_lowercase();
         let mut browser = state.borrow_mut();
         browser.generation = browser.generation.wrapping_add(1);
         let generation = browser.generation;
@@ -462,11 +464,14 @@ impl Browser {
         browser.selection.filter(
             &needle,
             |row, needle| {
-                full_fit
-                    || row.target != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
-            }
-            .then(|| row_score(row, needle))
-            .flatten(),
+                {
+                    full_fit
+                        || row.target
+                            != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+                }
+                .then(|| row_score(row, needle))
+                .flatten()
+            },
             |row| row.target.clone(),
         );
         browser.items.clear();
@@ -677,7 +682,7 @@ impl Browser {
 // This dependency-free scorer reproduces the ordering intent, not fuzzysort's
 // exact numerical scores.
 fn match_score(text: &str, needle: &str) -> Option<u32> {
-    let folded = text.to_ascii_lowercase();
+    let folded = text.to_lowercase();
     if needle.is_empty() || folded == needle {
         return Some(1000);
     }
@@ -1046,10 +1051,7 @@ impl ProviderMenu {
                 .list(list.clone())
                 .details(details.clone())
                 .hint(hint),
-            [
-                full_disclosure.as_any(),
-                key_hints.as_any(),
-            ],
+            [full_disclosure.as_any(), key_hints.as_any()],
         );
         let panel = frame.view().clone();
         let question_heading = Text::new(app, "Agent question")
@@ -1094,9 +1096,7 @@ impl ProviderMenu {
             .shrink(0.0)
             .truncate(true)
             .visible(false);
-        let question_options_content = View::new(app)
-            .column()
-            .width(Length::percent(100.0));
+        let question_options_content = View::new(app).column().width(Length::percent(100.0));
         let question_content = View::new(app)
             .column()
             .width(Length::percent(100.0))
@@ -1216,7 +1216,8 @@ impl ProviderMenu {
         self.escape.on_click(move |cx, _event| {
             cx.stop_propagation();
             let callback = callback.clone();
-            cx.app().defer(move |cx| callback(cx.app(), DialogResult::Cancelled));
+            cx.app()
+                .defer(move |cx| callback(cx.app(), DialogResult::Cancelled));
         });
     }
 
@@ -1295,12 +1296,7 @@ impl ProviderMenu {
         if !self.question_open || self.question_options.is_empty() {
             return;
         }
-        move_browser_selection(
-            &self.question_browser,
-            app,
-            &self.question_list,
-            forward,
-        );
+        move_browser_selection(&self.question_browser, app, &self.question_list, forward);
         let (cols, rows) = app.size();
         self.resize(cols, rows);
     }
@@ -1334,9 +1330,9 @@ impl ProviderMenu {
                 .and_then(|index| index.checked_sub(1))
                 .and_then(|index| self.question_options.get(index))
                 .or_else(|| {
-                self.question_options
-                    .iter()
-                    .find(|option| option.eq_ignore_ascii_case(value))
+                    self.question_options
+                        .iter()
+                        .find(|option| option.eq_ignore_ascii_case(value))
                 })
         };
         let answer = selected.map_or_else(|| value.to_owned(), Clone::clone);
@@ -1471,8 +1467,7 @@ impl ProviderMenu {
     fn show(&mut self, app: &App) {
         let focus = self.frame.focus_target();
         if !self.host.is_open() {
-            self.host
-                .push("provider-menu", &self.panel, focus.clone());
+            self.host.push("provider-menu", &self.panel, focus.clone());
         } else {
             self.host.set_focus_order(&self.panel, focus.clone());
         }
@@ -1493,10 +1488,7 @@ impl ProviderMenu {
         self.history.clear();
         let restored = self.host.clear();
         self.input.set_value("");
-        self.browser
-            .borrow_mut()
-            .selection
-            .replace(Vec::new());
+        self.browser.borrow_mut().selection.replace(Vec::new());
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         let (cols, rows) = app.size();
         self.shell.resize(cols, rows);
@@ -2676,7 +2668,10 @@ mod tests {
         assert!(question_rect.screen_y + f64::from(question_rect.height) <= 14.0);
         assert!(menu.close_question(&app));
 
-        assert!(menu.is_open(), "the parent provider menu remains on the stack");
+        assert!(
+            menu.is_open(),
+            "the parent provider menu remains on the stack"
+        );
         assert!(!menu.question_is_open());
         assert!(menu.input.is_focused(), "focus returns to the parent menu");
         assert_eq!(shell.draft.text(), "保留した下書き");
@@ -2848,6 +2843,41 @@ mod tests {
     }
 
     #[test]
+    fn search_matches_unicode_letter_case_in_visible_provider_rows() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.show_rows(
+            &app,
+            BrowseView::Providers,
+            vec![
+                Row {
+                    label: "Café AI".into(),
+                    description: "Provider connection".into(),
+                    category: "Services".into(),
+                    target: Target::Provider("cafe-ai".into()),
+                },
+                Row {
+                    label: "Azure".into(),
+                    description: "Cloud endpoint".into(),
+                    category: "Services".into(),
+                    target: Target::Provider("azure".into()),
+                },
+            ],
+        );
+
+        app.paste("CAFÉ");
+        let frame = app.render().text();
+
+        assert!(frame.contains("Café AI"), "{frame}");
+        assert_eq!(menu.browser.borrow().selection.visible_indices().len(), 1);
+        assert!(matches!(
+            menu.browser.borrow().selected(0),
+            Some(Target::Provider(id)) if id == "cafe-ai"
+        ));
+    }
+
+    #[test]
     fn follow_up_settings_reuse_dialog_and_require_runtime_support() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -2934,11 +2964,17 @@ mod tests {
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
-        assert_eq!(menu.browser.borrow().selection.options()[0].label, "Follow-up behavior");
+        assert_eq!(
+            menu.browser.borrow().selection.options()[0].label,
+            "Follow-up behavior"
+        );
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         assert_eq!(menu.browser.borrow().selection.options().len(), 2);
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().selection.options()[0].label, "Follow-up behavior");
+        assert_eq!(
+            menu.browser.borrow().selection.options()[0].label,
+            "Follow-up behavior"
+        );
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().selection.options().len(), 8);
         assert_eq!(menu.browser.borrow().selection.selected_index(), 2);
@@ -3302,10 +3338,16 @@ mod tests {
         app.resize(44, 15);
         menu.resize_with_app(&app, 44, 15);
         assert!(!app.render().text().contains("Full runs without a sandbox."));
-        assert!(menu.browser.borrow().selection.visible_indices().iter().all(|&index| {
-            menu.browser.borrow().selection.options()[index].target
-                != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
-        }));
+        assert!(menu
+            .browser
+            .borrow()
+            .selection
+            .visible_indices()
+            .iter()
+            .all(|&index| {
+                menu.browser.borrow().selection.options()[index].target
+                    != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+            }));
         app.resize(44, 16);
         menu.resize_with_app(&app, 44, 16);
         menu.navigate_list(&app, "end");
@@ -3706,10 +3748,7 @@ mod tests {
             .is_some_and(|menu| menu.input.is_focused()));
 
         app.press("esc");
-        assert!(owner
-            .borrow()
-            .as_ref()
-            .is_some_and(|menu| !menu.is_open()));
+        assert!(owner.borrow().as_ref().is_some_and(|menu| !menu.is_open()));
         assert!(shell.draft.is_focused());
         app.type_text("Y");
 

@@ -144,10 +144,11 @@ token counts only when the selected provider returns them.
 
 ## Checkpoint and resume semantics
 
-TaskSession writes a version 4 checkpoint only at a safe boundary with no running turn and accepts
-versions 1 through 4 on restore. Its bounded record contains task descriptions/states, lifecycle
+TaskSession writes a version 5 checkpoint only at a safe boundary with no running turn and accepts
+versions 1 through 5 on restore. Its bounded record contains task descriptions/states, lifecycle
 events and history, turn outcomes, metadata-only activity summaries, and canonical workspace path
-plus device/inode identity. It excludes workspace action inputs and observations. Serialization
+plus device/inode identity. Version 5 adds the metadata-only Agent question activity category. It
+excludes workspace action inputs and observations. Serialization
 stops at the 1 MiB encoded-output bound. Restore validates the workspace binding and reconstructs
 state without repeating a workspace action. CLI resume requires exactly one task in the checkpoint,
 and that task must be running. It creates a fresh running turn and builds the next model prompt from

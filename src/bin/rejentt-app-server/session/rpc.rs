@@ -362,6 +362,7 @@ pub(super) fn read_history(
     task: Uuid,
     after: Option<rejentt::streaming::TaskHistoryCursor>,
     limit: usize,
+    history_version: u8,
 ) -> Result<
     (
         Vec<rejentt::streaming::StreamEnvelope>,
@@ -370,7 +371,10 @@ pub(super) fn read_history(
     Fault,
 > {
     use rejentt::{
-        frontend::{FrontendProtocol, FRONTEND_PROTOCOL_VERSION, TASK_HISTORY_CAPABILITY},
+        frontend::{
+            FrontendProtocol, FRONTEND_PROTOCOL_VERSION, TASK_HISTORY_CAPABILITY,
+            TASK_HISTORY_CAPABILITY_V2,
+        },
         streaming::{EventSink, StreamEmitter, StreamEnvelope},
     };
     if limit == 0 || limit > 32 {
@@ -385,9 +389,13 @@ pub(super) fn read_history(
             Ok(())
         }
     }
-    let contract =
-        FrontendProtocol::negotiate(FRONTEND_PROTOCOL_VERSION, &[TASK_HISTORY_CAPABILITY], &[])
-            .map_err(|_| Fault::State("history_unavailable"))?;
+    let capability = match history_version {
+        1 => TASK_HISTORY_CAPABILITY,
+        2 => TASK_HISTORY_CAPABILITY_V2,
+        _ => return Err(Fault::State("history_unavailable")),
+    };
+    let contract = FrontendProtocol::negotiate(FRONTEND_PROTOCOL_VERSION, &[capability], &[])
+        .map_err(|_| Fault::State("history_unavailable"))?;
     let page = contract
         .prepare_task_history(chat.session(), task, after, limit)
         .map_err(|_| Fault::State("history_unavailable"))?;
@@ -395,7 +403,13 @@ pub(super) fn read_history(
     let progress = page
         .deliver(&mut emitter)
         .map_err(|_| Fault::State("history_unavailable"))?;
-    Ok((emitter.into_inner().0, progress))
+    let mut events = emitter.into_inner().0;
+    if history_version == 1 {
+        for event in &mut events {
+            event.version = 1;
+        }
+    }
+    Ok((events, progress))
 }
 
 pub(super) type HistoryCursors =
@@ -404,6 +418,7 @@ pub(super) fn history_page(
     chat: &ChatSession,
     cursors: &mut HistoryCursors,
     p: History,
+    history_version: u8,
 ) -> super::ParamsResult {
     let after = match p.cursor {
         Some(cursor) => Some(
@@ -415,7 +430,7 @@ pub(super) fn history_page(
         ),
         None => None,
     };
-    let (events, progress) = read_history(chat, p.task_id, after, p.limit)?;
+    let (events, progress) = read_history(chat, p.task_id, after, p.limit, history_version)?;
     let token = Uuid::new_v4();
     if cursors.len() >= 64 {
         cursors.pop_front();

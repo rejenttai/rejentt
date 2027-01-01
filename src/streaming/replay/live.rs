@@ -12,7 +12,7 @@ use uuid::Uuid;
 #[derive(Debug)]
 pub struct LiveTaskHistoryPage {
     events: Vec<(StreamEvent, TaskHistoryCursor)>,
-    after: TaskHistoryCursor,
+    filtered_after: TaskHistoryCursor,
     has_more: bool,
 }
 
@@ -64,12 +64,35 @@ pub fn prepare_live_task_history_page(
     }
     Ok(LiveTaskHistoryPage {
         events,
-        after,
+        filtered_after: after,
         has_more: page.has_more,
     })
 }
 
 impl LiveTaskHistoryPage {
+    /// Hide question activity from version 1 consumers while acknowledging
+    /// its independent activity position so pagination still advances.
+    pub(crate) fn without_agent_question_records(mut self) -> Self {
+        use crate::task_lifecycle::TaskActivityKind;
+
+        let mut kept = Vec::with_capacity(self.events.len());
+        for (event, position) in self.events {
+            if matches!(
+                &event,
+                StreamEvent::TaskActivityRecorded {
+                    kind: TaskActivityKind::AgentQuestion,
+                    ..
+                }
+            ) {
+                self.filtered_after.activity_position = position.activity_position;
+            } else {
+                kept.push((event, position));
+            }
+        }
+        self.events = kept;
+        self
+    }
+
     /// Deliver lifecycle records before activity records without implying a
     /// total order. Only a successful sink return advances acknowledgement.
     /// On failure, prepare a new page using the returned cursor. A sink that
@@ -88,15 +111,30 @@ impl LiveTaskHistoryPage {
         self,
         mut emit: impl FnMut(StreamEvent) -> Result<(), EmitError<E>>,
     ) -> Result<LiveTaskHistoryProgress, LiveTaskHistoryDeliveryError<E>> {
-        let mut acknowledged = self.after;
+        let mut acknowledged = self.filtered_after;
         for (event, position) in self.events {
+            let lifecycle_position = match &event {
+                StreamEvent::TaskLifecycleChanged { .. } => Some(position.lifecycle_position),
+                StreamEvent::TaskActivityRecorded { .. } => None,
+                _ => unreachable!("task history pages contain only history events"),
+            };
+            let activity_position = match &event {
+                StreamEvent::TaskActivityRecorded { .. } => Some(position.activity_position),
+                StreamEvent::TaskLifecycleChanged { .. } => None,
+                _ => unreachable!("task history pages contain only history events"),
+            };
             if let Err(cause) = emit(event) {
                 return Err(LiveTaskHistoryDeliveryError {
                     acknowledged,
                     cause,
                 });
             }
-            acknowledged = position;
+            if let Some(position) = lifecycle_position {
+                acknowledged.lifecycle_position = position;
+            }
+            if let Some(position) = activity_position {
+                acknowledged.activity_position = position;
+            }
         }
         Ok(LiveTaskHistoryProgress {
             acknowledged,

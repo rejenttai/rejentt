@@ -2460,7 +2460,7 @@ mod text_stream_tests {
             .map(|line| serde_json::from_str(line).expect("JSONL envelope"))
             .collect();
 
-        assert_eq!(events[0]["version"], 1);
+        assert_eq!(events[0]["version"], 2);
         assert_eq!(events[0]["sequence"], 1);
         assert_eq!(events[0]["type"], "text_delta");
         assert_eq!(events[0]["item_id"], "decision-1");

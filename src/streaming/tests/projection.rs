@@ -152,7 +152,7 @@ fn task_history_page_projects_correlated_records_with_separate_positions_and_red
     assert!(events
         .iter()
         .enumerate()
-        .all(|(index, event)| event.version == 1 && event.sequence == index as u64 + 1));
+        .all(|(index, event)| event.version == 2 && event.sequence == index as u64 + 1));
 
     assert_eq!(
         events[0].event,
@@ -168,7 +168,7 @@ fn task_history_page_projects_correlated_records_with_separate_positions_and_red
     assert_eq!(
         serde_json::to_value(&events[0]).unwrap(),
         serde_json::json!({
-            "version": 1,
+            "version": 2,
             "sequence": 1,
             "type": "task_lifecycle_changed",
             "task_id": task_id.to_string(),
@@ -201,7 +201,7 @@ fn task_history_page_projects_correlated_records_with_separate_positions_and_red
     assert_eq!(
         serde_json::to_value(&events[4]).unwrap(),
         serde_json::json!({
-            "version": 1,
+            "version": 2,
             "sequence": 5,
             "type": "task_activity_recorded",
             "task_id": task_id.to_string(),
@@ -247,7 +247,7 @@ fn task_history_projection_emits_only_the_matching_validated_call_ids() {
     assert!(events
         .iter()
         .enumerate()
-        .all(|(index, event)| event.version == 1 && event.sequence == index as u64 + 1));
+        .all(|(index, event)| event.version == 2 && event.sequence == index as u64 + 1));
     assert_eq!(
         events[4].event,
         StreamEvent::TaskActivityRecorded {
@@ -273,7 +273,7 @@ fn task_history_projection_emits_only_the_matching_validated_call_ids() {
     assert_eq!(
         serde_json::to_value(&events[4]).unwrap(),
         serde_json::json!({
-            "version": 1,
+            "version": 2,
             "sequence": 5,
             "type": "task_activity_recorded",
             "task_id": task_id.to_string(),
@@ -390,7 +390,7 @@ fn activity_projection_reuses_snapshot_positions_without_mutating_session() {
     let events = emitter.into_inner().0;
     assert_eq!(events.len(), positions.len());
     for (index, (event, position)) in events.iter().zip(positions.iter()).enumerate() {
-        assert_eq!(event.version, 1);
+        assert_eq!(event.version, 2);
         assert_eq!(event.sequence, index as u64 + 1);
         assert_eq!(
             event.event,

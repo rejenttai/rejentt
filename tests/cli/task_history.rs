@@ -502,7 +502,7 @@ fn task_history_replays_saved_history_as_versioned_event_pages() {
     assert_eq!(first["format"], "events");
     assert_eq!(first["task_state"], "running");
     assert_eq!(first["events"].as_array().unwrap().len(), 2);
-    assert_eq!(first["events"][0]["version"], 1);
+    assert_eq!(first["events"][0]["version"], 2);
     assert_eq!(first["events"][0]["sequence"], 1);
     assert_eq!(first["events"][0]["type"], "task_lifecycle_changed");
     assert_eq!(first["events"][0]["history_position"], 1);

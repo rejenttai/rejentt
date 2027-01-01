@@ -34,8 +34,10 @@ struct Capabilities {
     initialized: bool,
     session: bool,
     live: bool,
+    live_version: u8,
     approval: bool,
     history: bool,
+    history_version: u8,
     result_pages: bool,
     activity_pages: bool,
     supervised: bool,
@@ -55,17 +57,23 @@ impl Capabilities {
                 .any(|n| n == cap)
         };
         let session = has(SESSION_CAP);
-        let live = session && has(EVENT_CAP);
+        let live_v1 = session && has(EVENT_CAP_V1);
+        let live_v2 = session && has(EVENT_CAP_V2);
+        let live = live_v1 || live_v2;
         let approval = session && has(APPROVAL_CAP) && role == Role::Owner;
-        let history = session && has(HISTORY_CAP);
+        let history_v1 = session && has(HISTORY_CAP_V1);
+        let history_v2 = session && has(HISTORY_CAP_V2);
+        let history = history_v1 || history_v2;
         let activity_pages = session && role == Role::Owner && has(ACTIVITY_DETAIL_CAP);
         let result_pages = session && role == Role::Owner && has(RESULT_CAP);
         let supervised = session && has(SUPERVISED_CAP);
         let pairs = [
             (SESSION_CAP, session),
-            (EVENT_CAP, live),
+            (EVENT_CAP_V1, live_v1),
+            (EVENT_CAP_V2, live_v2),
             (APPROVAL_CAP, approval),
-            (HISTORY_CAP, history),
+            (HISTORY_CAP_V1, history_v1),
+            (HISTORY_CAP_V2, history_v2),
             (RESULT_CAP, result_pages),
             (ACTIVITY_DETAIL_CAP, activity_pages),
             (SUPERVISED_CAP, supervised),
@@ -81,8 +89,22 @@ impl Capabilities {
             initialized: true,
             session,
             live,
+            live_version: if live_v2 {
+                2
+            } else if live_v1 {
+                1
+            } else {
+                0
+            },
             approval,
             history,
+            history_version: if history_v2 {
+                2
+            } else if history_v1 {
+                1
+            } else {
+                0
+            },
             result_pages,
             activity_pages,
             supervised,
@@ -120,8 +142,10 @@ impl Managed {
         session.initialized = true;
         session.session_rpc = true;
         session.live_events = true;
+        session.live_event_version = 2;
         session.approval = true;
         session.history = true;
+        session.history_version = 2;
         session.result_pages = true;
         session.activity_pages = true;
         session.background = true;
@@ -595,7 +619,7 @@ impl Service {
                     .peers
                     .get_mut(&peer)
                     .ok_or(rpc::Fault::State("connection_closed"))?;
-                rpc::history_page(chat, &mut client.cursors, p)
+                rpc::history_page(chat, &mut client.cursors, p, caps.history_version)
             }
             C::TurnStart(params) => {
                 Self::require_control(self.attached_scope(peer, params.thread_id)?)?;
@@ -689,11 +713,12 @@ impl Service {
                     .sessions
                     .get(&params.thread_id)
                     .ok_or(rpc::Fault::State("thread_not_attached"))?;
-                let mut page =
-                    managed
-                        .session
-                        .replay
-                        .page(params.epoch, params.after, params.limit)?;
+                let mut page = managed.session.replay.page(
+                    params.epoch,
+                    params.after,
+                    params.limit,
+                    caps.live_version,
+                )?;
                 if role != Role::Owner {
                     if let Some(events) = page["events"].as_array_mut() {
                         let before = events.len();
@@ -789,6 +814,7 @@ impl Service {
                 }
             }
             _ => {
+                let mut outgoing = Vec::new();
                 let peers: Vec<_> = self
                     .peers
                     .iter()
@@ -804,25 +830,39 @@ impl Service {
                     if !grant.allows(thread) {
                         continue;
                     }
-                    let mut value = notification.clone();
-                    match value["method"].as_str() {
+                    let value = match notification["method"].as_str() {
                         Some("event") => {
                             if !p.caps.live {
                                 continue;
                             }
+                            let Some(sequence) = notification["params"]["sequence"].as_u64() else {
+                                return Err(io::Error::other("event replay sequence missing"));
+                            };
+                            let Some(event) =
+                                managed.session.replay.value(sequence, p.caps.live_version)
+                            else {
+                                continue;
+                            };
+                            let mut value = rpc::notification("event", event);
                             if grant.role != Role::Owner && !metadata_event(&mut value["params"]) {
                                 continue;
                             }
+                            value
                         }
                         Some("turn/settled") => {
+                            let mut value = notification.clone();
                             if grant.role != Role::Owner {
                                 if let Some(params) = value["params"].as_object_mut() {
                                     params.remove("final_message");
                                 }
                             }
+                            value
                         }
                         _ => continue,
-                    }
+                    };
+                    outgoing.push((peer, value));
+                }
+                for (peer, value) in outgoing {
                     self.output(peer, value);
                 }
             }

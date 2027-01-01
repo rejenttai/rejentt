@@ -327,7 +327,7 @@ fn checkpoint_version_three_with_a_call_id_still_restores() {
 }
 
 #[test]
-fn checkpoint_version_four_round_trips_agent_question_activity() {
+fn checkpoint_version_five_round_trips_agent_question_activity() {
     let workspace = TempWorkspace::new();
     let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
     let task_id = session.create_task("round trip an agent question").id();
@@ -348,7 +348,7 @@ fn checkpoint_version_four_round_trips_agent_question_activity() {
 
     let bytes = session.export_checkpoint().unwrap();
     let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(document["version"], 4);
+    assert_eq!(document["version"], 5);
     assert_eq!(
         document["tasks"][0]["activity_history"][0]["summary"]["kind"],
         "agent_question"
@@ -382,14 +382,14 @@ fn checkpoint_rejects_unknown_version_before_decoding_new_activity() {
         .unwrap();
     let mut document: serde_json::Value =
         serde_json::from_slice(&session.export_checkpoint().unwrap()).unwrap();
-    document["version"] = serde_json::json!(5);
+    document["version"] = serde_json::json!(6);
     document["tasks"][0]["activity_history"][0]["summary"]["kind"] =
         serde_json::json!("future_activity");
     let bytes = serde_json::to_vec(&document).unwrap();
 
     assert_eq!(
         TaskSession::restore_checkpoint_in_workspace(&bytes, workspace.0.path()).unwrap_err(),
-        TaskSessionCheckpointError::UnsupportedVersion { version: 5 },
+        TaskSessionCheckpointError::UnsupportedVersion { version: 6 },
     );
 }
 
@@ -402,7 +402,7 @@ fn checkpoint_rejects_duplicate_json_fields_before_restoring() {
     let json = String::from_utf8(bytes).unwrap();
 
     for duplicate in [
-        json.replacen("\"version\":4", "\"version\":4,\"version\":4", 1),
+        json.replacen("\"version\":5", "\"version\":5,\"version\":5", 1),
         json.replacen(
             "\"description\":\"duplicate checkpoint field\"",
             "\"description\":\"duplicate checkpoint field\",\"description\":\"second value\"",

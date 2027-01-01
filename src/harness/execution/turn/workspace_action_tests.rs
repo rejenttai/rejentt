@@ -108,6 +108,11 @@ fn agent_question_uses_its_owner_callback_without_permission_authority() {
         result.stop_reason(),
         GoalTurnStopReason::ActionBudgetExhausted
     );
+    assert_eq!(
+        result.actions_taken(),
+        1,
+        "owner questions consume one action slot"
+    );
 }
 
 #[test]
@@ -122,22 +127,22 @@ fn noninteractive_agent_question_has_an_explicit_unavailable_result() {
     }]);
     let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
     let mut phases = Vec::new();
-    let mut observe = |observation: ToolDispatchObservation<'_>| phases.push(observation.phase);
-
-    let result = run_observed_permission_turn(
-        &mut session,
-        task_id,
-        turn_id,
-        "ask for confirmation",
-        1,
-        &mut decisions,
-        &mut gate,
-        None,
-        &mut observe,
-        None,
-    )
-    .expect("noninteractive hosts settle question unavailability");
-    drop(observe);
+    let result = {
+        let mut observe = |observation: ToolDispatchObservation<'_>| phases.push(observation.phase);
+        run_observed_permission_turn(
+            &mut session,
+            task_id,
+            turn_id,
+            "ask for confirmation",
+            1,
+            &mut decisions,
+            &mut gate,
+            None,
+            &mut observe,
+            None,
+        )
+        .expect("noninteractive hosts settle question unavailability")
+    };
 
     assert!(matches!(
         result.observations().first(),
@@ -168,22 +173,22 @@ fn interactive_agent_question_reports_awaiting_user_between_admission_and_settle
     let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
     let mut prompt = |_, _, _: &AgentQuestionRequest| AgentQuestionResponse::Answered("yes".into());
     let mut phases = Vec::new();
-    let mut observe = |observation: ToolDispatchObservation<'_>| phases.push(observation.phase);
-
-    let result = run_observed_permission_turn(
-        &mut session,
-        task_id,
-        turn_id,
-        "ask for confirmation",
-        1,
-        &mut decisions,
-        &mut gate,
-        Some(&mut prompt),
-        &mut observe,
-        None,
-    )
-    .expect("interactive owner response settles question");
-    drop(observe);
+    let result = {
+        let mut observe = |observation: ToolDispatchObservation<'_>| phases.push(observation.phase);
+        run_observed_permission_turn(
+            &mut session,
+            task_id,
+            turn_id,
+            "ask for confirmation",
+            1,
+            &mut decisions,
+            &mut gate,
+            Some(&mut prompt),
+            &mut observe,
+            None,
+        )
+        .expect("interactive owner response settles question")
+    };
 
     assert!(matches!(
         result.observations().first(),

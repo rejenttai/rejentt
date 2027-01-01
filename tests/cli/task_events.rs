@@ -60,7 +60,7 @@ fn task_json_history_events_advance_through_a_live_invocations_turns() {
         .map(|line| serde_json::from_str(line).expect("only JSON on stdout"))
         .collect();
     assert!(events.iter().enumerate().all(|(index, event)| {
-        event["version"].as_u64() == Some(1) && event["sequence"].as_u64() == Some(index as u64 + 1)
+        event["version"].as_u64() == Some(2) && event["sequence"].as_u64() == Some(index as u64 + 1)
     }));
     let positions = |kind: &str, field: &str| {
         events

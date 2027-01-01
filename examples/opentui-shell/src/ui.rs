@@ -110,16 +110,12 @@ impl DialogHost {
             let Some(inner) = dismiss.upgrade() else {
                 return;
             };
-            let over_surface = inner
-                .entries
-                .borrow()
-                .last()
-                .is_some_and(|entry| {
-                    entry
-                        .surface
-                        .rect()
-                        .contains(f64::from(event.x), f64::from(event.y))
-                });
+            let over_surface = inner.entries.borrow().last().is_some_and(|entry| {
+                entry
+                    .surface
+                    .rect()
+                    .contains(f64::from(event.x), f64::from(event.y))
+            });
             if over_surface {
                 return;
             }
@@ -160,9 +156,7 @@ impl DialogHost {
                 }
                 return;
             }
-            let is_tab = key.matches("tab")
-                || key.matches("shift+tab")
-                || key.matches("backtab");
+            let is_tab = key.matches("tab") || key.matches("shift+tab") || key.matches("backtab");
             if is_tab && modal_open {
                 cx.prevent_default();
                 cx.stop_propagation();
@@ -170,13 +164,16 @@ impl DialogHost {
                 return;
             }
 
-            let top = inner.entries.borrow().last().map(|entry| {
-                (entry.surface.clone(), entry.focus_order.clone())
-            });
+            let top = inner
+                .entries
+                .borrow()
+                .last()
+                .map(|entry| (entry.surface.clone(), entry.focus_order.clone()));
             if let Some((surface, focus_order)) = top {
-                let focus_is_inside = cx.app().focused().is_some_and(|focused| {
-                    is_descendant(&focused, &surface)
-                });
+                let focus_is_inside = cx
+                    .app()
+                    .focused()
+                    .is_some_and(|focused| is_descendant(&focused, &surface));
                 if !focus_is_inside {
                     if let Some(focus) = focus_order
                         .iter()
@@ -345,12 +342,10 @@ impl DialogHost {
     pub(crate) fn on_result(&self, callback: impl Fn(&App, DialogResult) + 'static) {
         let callback = Rc::new(callback);
         let escape = callback.clone();
-        *self.0.escape.borrow_mut() = Some(Rc::new(move |app| {
-            escape(app, DialogResult::Cancelled)
-        }));
-        *self.0.dismiss.borrow_mut() = Some(Rc::new(move |app| {
-            callback(app, DialogResult::Dismissed)
-        }));
+        *self.0.escape.borrow_mut() =
+            Some(Rc::new(move |app| escape(app, DialogResult::Cancelled)));
+        *self.0.dismiss.borrow_mut() =
+            Some(Rc::new(move |app| callback(app, DialogResult::Dismissed)));
     }
 }
 
@@ -442,18 +437,20 @@ impl DialogFrame {
             .heading
             .as_ref()
             .filter(|widget| {
-                slots.header.as_ref().is_none_or(|header| {
-                    !is_descendant(&widget.as_any(), header)
-                })
+                slots
+                    .header
+                    .as_ref()
+                    .is_none_or(|header| !is_descendant(&widget.as_any(), header))
             })
             .map(|widget| widget.as_any());
         let standalone_input_row = slots
             .input_row
             .as_ref()
             .filter(|widget| {
-                slots.header.as_ref().is_none_or(|header| {
-                    !is_descendant(&widget.as_any(), header)
-                })
+                slots
+                    .header
+                    .as_ref()
+                    .is_none_or(|header| !is_descendant(&widget.as_any(), header))
             })
             .map(|widget| widget.as_any());
         let children = header
@@ -538,13 +535,7 @@ impl DialogFrame {
         }
     }
 
-    pub(crate) fn confirm(
-        &self,
-        title: &str,
-        body: &str,
-        placeholder: &str,
-        wrap: WrapMode,
-    ) {
+    pub(crate) fn confirm(&self, title: &str, body: &str, placeholder: &str, wrap: WrapMode) {
         self.message(title, body, Some(placeholder), None, wrap, self.theme.muted);
     }
 
@@ -612,11 +603,7 @@ impl DialogFrame {
             list.visible(false);
         }
         if let Some(details) = &self.slots.details {
-            details
-                .wrap(wrap)
-                .fg(color)
-                .set_text(body)
-                .visible(true);
+            details.wrap(wrap).fg(color).set_text(body).visible(true);
         }
         if let Some(hint_widget) = &self.slots.hint {
             hint_widget
@@ -632,10 +619,7 @@ impl DialogFrame {
 
     /// Routes input submission as a neutral result to the owning interaction
     /// state machine. Hidden inputs remain inert.
-    pub(crate) fn on_submit(
-        &self,
-        callback: impl Fn(&App, DialogResult) + 'static,
-    ) -> bool {
+    pub(crate) fn on_submit(&self, callback: impl Fn(&App, DialogResult) + 'static) -> bool {
         let Some(input) = &self.slots.input else {
             return false;
         };
@@ -725,8 +709,10 @@ impl<T> SelectState<T> {
         score: impl Fn(&T, &str) -> Option<u32>,
         key: impl Fn(&T) -> K,
     ) {
-        let query = query.trim().to_ascii_lowercase();
-        let previous = (self.query == query).then(|| self.selected().map(&key)).flatten();
+        let query = query.trim().to_lowercase();
+        let previous = (self.query == query)
+            .then(|| self.selected().map(&key))
+            .flatten();
         self.query = query.clone();
         let mut ranked = self
             .options
@@ -761,7 +747,9 @@ impl<T> SelectState<T> {
 
     #[cfg(test)]
     pub(crate) fn visible_values(&self) -> impl Iterator<Item = &T> {
-        self.visible.iter().filter_map(|&index| self.options.get(index))
+        self.visible
+            .iter()
+            .filter_map(|&index| self.options.get(index))
     }
 
     pub(crate) fn selected_index(&self) -> usize {
@@ -786,11 +774,7 @@ impl<T> SelectState<T> {
         true
     }
 
-    pub(crate) fn select_key<K: PartialEq>(
-        &mut self,
-        wanted: &K,
-        key: impl Fn(&T) -> K,
-    ) -> bool {
+    pub(crate) fn select_key<K: PartialEq>(&mut self, wanted: &K, key: impl Fn(&T) -> K) -> bool {
         let Some(index) = self
             .visible
             .iter()
@@ -888,7 +872,10 @@ mod tests {
         };
         select.filter("alp", score, Clone::clone);
 
-        assert_eq!(select.visible_values().collect::<Vec<_>>(), ["Alpha", "Alphabet", "xalp"]);
+        assert_eq!(
+            select.visible_values().collect::<Vec<_>>(),
+            ["Alpha", "Alphabet", "xalp"]
+        );
         assert!(select.select_key(&"xalp".to_owned(), Clone::clone));
         select.filter("alp", score, Clone::clone);
         assert_eq!(select.selected(), Some(&"xalp".to_owned()));
@@ -915,7 +902,11 @@ mod tests {
             DialogSlots::default().heading(heading).details(details),
             std::iter::empty(),
         );
-        frame.alert("Connection information", "Provider settings are unavailable.", "Enter / Esc to close");
+        frame.alert(
+            "Connection information",
+            "Provider settings are unavailable.",
+            "Enter / Esc to close",
+        );
         frame.place(8, 3, 44, 8, 1, 1);
         root.add(frame.view());
         frame.view().visible(true);
@@ -947,7 +938,11 @@ mod tests {
                 .details(details),
             std::iter::empty(),
         );
-        frame.prompt("Endpoint", "Enter a provider endpoint.", "https://example.invalid");
+        frame.prompt(
+            "Endpoint",
+            "Enter a provider endpoint.",
+            "https://example.invalid",
+        );
         frame.place(8, 3, 44, 8, 1, 1);
         root.add(frame.view());
         frame.view().visible(true);
@@ -976,7 +971,11 @@ mod tests {
                 .input(input.clone()),
             std::iter::empty(),
         );
-        frame.prompt("Endpoint", "Enter a provider endpoint.", "https://example.invalid");
+        frame.prompt(
+            "Endpoint",
+            "Enter a provider endpoint.",
+            "https://example.invalid",
+        );
         frame.place(8, 3, 44, 8, 1, 1);
         root.add(frame.view());
         frame.view().visible(true);
@@ -1477,7 +1476,11 @@ mod tests {
             .child(&Text::new(&app, "temporary dialog"))
             .child(&dialog_input);
         let host = DialogHost::new(&app, &root);
-        let resize_handler = host.0.resize_handler.get().expect("registered host resize handler");
+        let resize_handler = host
+            .0
+            .resize_handler
+            .get()
+            .expect("registered host resize handler");
         assert!(host.push("temporary", &surface, Some(dialog_input.as_any())));
         app.render();
 

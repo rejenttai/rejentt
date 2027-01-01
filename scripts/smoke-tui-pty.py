@@ -354,6 +354,9 @@ def smoke_event_capture(binary):
                 ):
                     raise RuntimeError("invalid event capture must not take over the terminal")
 
+            # The existing interactive terminal descriptor must not be accepted
+            # as a recording, even when the child inherits it explicitly.
+            reject(slave, b"event capture must be a regular file")
             reject(0, b"expected event descriptor >= 3", inherit=False)
             read_end, write_end = os.pipe()
             try:
@@ -361,6 +364,10 @@ def smoke_event_capture(binary):
             finally:
                 os.close(read_end)
                 os.close(write_end)
+
+            capture.write_bytes(b"")
+            with capture.open("r+b") as writable:
+                reject(writable.fileno(), b"capture descriptor must be read-only")
 
             recovery_event = dict(
                 version=1, sequence=1, type="text_delta", item_id="reply", text="RECOVERED-REPLY"
@@ -370,6 +377,9 @@ def smoke_event_capture(binary):
             with capture.open("rb") as source:
                 source.seek(1)
                 fd = source.fileno()
+                reject(fd, b"event record")
+                if source.tell() != 1 or capture.read_bytes() != damaged:
+                    raise RuntimeError("strict event capture rejection changed its input")
                 for width, status, reply in (
                     (80, "Incomplete capture: no outcome recorded", "RECOVERED-REPLY"),
                     (9, "!", "RECOVERED"),
@@ -1788,23 +1798,26 @@ def smoke_blocked_shutdown_signals(binary):
             signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM,
             signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU,
         ):
-            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
-            try:
-                refused = subprocess.run(
-                    [str(binary), "--take-terminal"], stdin=slave, stdout=slave,
-                    stderr=subprocess.PIPE, start_new_session=True, timeout=5,
-                    check=False,
-                )
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-            detail = f"launcher blocks required shutdown signal {int(signum)}".encode()
-            if (
-                refused.returncode != 1
-                or detail not in refused.stderr
-                or select.select([master], [], [], 0)[0]
-                or termios.tcgetattr(slave) != before
-            ):
-                raise RuntimeError(f"did not refuse blocked {signum.name} before takeover")
+            for args in ([], ["--take-terminal"]):
+                previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+                try:
+                    refused = subprocess.run(
+                        [str(binary), *args], stdin=slave, stdout=slave,
+                        stderr=subprocess.PIPE, start_new_session=True, timeout=5,
+                        check=False,
+                    )
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                detail = f"launcher blocks required shutdown signal {int(signum)}".encode()
+                if (
+                    refused.returncode != 1
+                    or detail not in refused.stderr
+                    or select.select([master], [], [], 0)[0]
+                    or termios.tcgetattr(slave) != before
+                ):
+                    raise RuntimeError(
+                        f"did not refuse blocked {signum.name} before takeover for {args}"
+                    )
     finally:
         os.close(slave)
         os.close(master)

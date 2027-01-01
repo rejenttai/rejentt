@@ -33,9 +33,11 @@ use std::{
 use uuid::Uuid;
 
 const SESSION_CAP: &str = "rejentt.session-rpc.v1";
-const EVENT_CAP: &str = "rejentt.live-events.v1";
+const EVENT_CAP_V1: &str = "rejentt.live-events.v1";
+const EVENT_CAP_V2: &str = "rejentt.live-events.v2";
 const APPROVAL_CAP: &str = "rejentt.approval.v1";
-const HISTORY_CAP: &str = rejentt::frontend::TASK_HISTORY_CAPABILITY;
+const HISTORY_CAP_V1: &str = rejentt::frontend::TASK_HISTORY_CAPABILITY;
+const HISTORY_CAP_V2: &str = rejentt::frontend::TASK_HISTORY_CAPABILITY_V2;
 const RESULT_CAP: &str = "rejentt.turn-result-pages.v1";
 const ACTIVITY_DETAIL_CAP: &str = "rejentt.retained-activity-pages.v1";
 const MAX_REQUEST: usize = 64 * 1024;
@@ -125,7 +127,43 @@ struct Replay {
     epoch: Uuid,
     next: u64,
     bytes: usize,
-    events: VecDeque<(u64, usize, Value)>,
+    events: VecDeque<ReplayEvent>,
+    legacy_invocation: Option<Uuid>,
+    legacy_next_event_sequence: u64,
+}
+
+struct ReplayEvent {
+    sequence: u64,
+    bytes: usize,
+    v1: Option<(usize, Value)>,
+    v2: (usize, Value),
+}
+
+fn legacy_event(
+    event: &rejentt::streaming::StreamEnvelope,
+) -> Option<rejentt::streaming::StreamEnvelope> {
+    use rejentt::streaming::{StreamEvent, ToolPresentationDetail, ToolProgressPhase};
+
+    let mut event = event.clone();
+    if matches!(
+        &event.event,
+        StreamEvent::TaskToolProgress {
+            phase: ToolProgressPhase::AwaitingUser,
+            ..
+        } | StreamEvent::TaskActivityRecorded {
+            kind: rejentt::task_lifecycle::TaskActivityKind::AgentQuestion,
+            ..
+        }
+    ) {
+        return None;
+    }
+    if let StreamEvent::TaskToolProgress { detail, .. } = &mut event.event {
+        if matches!(detail, Some(ToolPresentationDetail::AgentQuestion { .. })) {
+            *detail = None;
+        }
+    }
+    event.version = 1;
+    Some(event)
 }
 impl Replay {
     fn new() -> Self {
@@ -134,6 +172,8 @@ impl Replay {
             next: 1,
             bytes: 0,
             events: VecDeque::new(),
+            legacy_invocation: None,
+            legacy_next_event_sequence: 1,
         }
     }
     fn push(
@@ -141,53 +181,109 @@ impl Replay {
         thread_id: Uuid,
         invocation_id: Uuid,
         event: rejentt::streaming::StreamEnvelope,
-    ) -> io::Result<Value> {
+    ) -> io::Result<u64> {
         let sequence = self.next;
         self.next = self
             .next
             .checked_add(1)
             .ok_or_else(|| io::Error::other("event sequence exhausted"))?;
-        let value = json!({"thread_id":thread_id,"epoch":self.epoch,"sequence":sequence,
+        let mut event = event;
+        event.version = 2;
+        let value_v2 = json!({"thread_id":thread_id,"epoch":self.epoch,"sequence":sequence,
             "invocation_id":invocation_id,"event":event});
-        let size = serde_json::to_vec(&value).map_err(io::Error::other)?.len();
-        if size > PAGE_BYTES {
+        let size_v2 = serde_json::to_vec(&value_v2)
+            .map_err(io::Error::other)?
+            .len();
+        if size_v2 > PAGE_BYTES {
             return Err(io::Error::other("event too large"));
         }
-        while self.events.len() >= REPLAY_COUNT || self.bytes + size > REPLAY_BYTES {
-            let (_, old, _) = self
+
+        if self.legacy_invocation != Some(invocation_id) {
+            self.legacy_invocation = Some(invocation_id);
+            self.legacy_next_event_sequence = 1;
+        }
+        let value_v1 = match legacy_event(&event) {
+            Some(mut legacy) => {
+                legacy.sequence = self.legacy_next_event_sequence;
+                self.legacy_next_event_sequence = self
+                    .legacy_next_event_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("legacy event sequence exhausted"))?;
+                Some(
+                    json!({"thread_id":thread_id,"epoch":self.epoch,"sequence":sequence,
+                    "invocation_id":invocation_id,"event":legacy}),
+                )
+            }
+            None => None,
+        };
+        let size_v1 = value_v1
+            .as_ref()
+            .map(|value| serde_json::to_vec(value).map(|bytes| bytes.len()))
+            .transpose()
+            .map_err(io::Error::other)?;
+        let retained_bytes = size_v2.saturating_add(size_v1.unwrap_or(0));
+        while self.events.len() >= REPLAY_COUNT
+            || self.bytes.saturating_add(retained_bytes) > REPLAY_BYTES
+        {
+            let old = self
                 .events
                 .pop_front()
                 .ok_or_else(|| io::Error::other("event retention"))?;
-            self.bytes -= old;
+            self.bytes -= old.bytes;
         }
-        self.bytes += size;
-        self.events.push_back((sequence, size, value.clone()));
-        Ok(value)
+        self.bytes += retained_bytes;
+        self.events.push_back(ReplayEvent {
+            sequence,
+            bytes: retained_bytes,
+            v1: size_v1.zip(value_v1),
+            v2: (size_v2, value_v2),
+        });
+        Ok(sequence)
     }
-    fn page(&self, epoch: Uuid, after: u64, limit: usize) -> ParamsResult {
+
+    fn value(&self, sequence: u64, version: u8) -> Option<Value> {
+        let event = self
+            .events
+            .iter()
+            .find(|event| event.sequence == sequence)?;
+        match version {
+            1 => event.v1.as_ref().map(|(_, value)| value.clone()),
+            2 => Some(event.v2.1.clone()),
+            _ => None,
+        }
+    }
+
+    fn page(&self, epoch: Uuid, after: u64, limit: usize, version: u8) -> ParamsResult {
         if epoch != self.epoch {
             return Err(rpc::Fault::State("cursor_expired"));
         }
-        let earliest = self.events.front().map_or(self.next, |row| row.0);
+        let earliest = self.events.front().map_or(self.next, |row| row.sequence);
         if after < earliest.saturating_sub(1) {
             return Err(rpc::Fault::State("cursor_expired"));
         }
-        if after >= self.next || limit == 0 || limit > PAGE_COUNT {
+        if after >= self.next || limit == 0 || limit > PAGE_COUNT || !matches!(version, 1 | 2) {
             return Err(rpc::Fault::Invalid);
         }
-        let (mut bytes, mut next, mut events) = (0, after, Vec::new());
-        for (seq, size, value) in self
-            .events
-            .iter()
-            .filter(|entry| entry.0 > after)
-            .take(limit)
-        {
-            if bytes + size > PAGE_BYTES {
+        let (mut bytes, mut next, mut events): (usize, u64, Vec<Value>) = (0, after, Vec::new());
+        for entry in self.events.iter().filter(|entry| entry.sequence > after) {
+            let selected = match version {
+                1 => entry.v1.as_ref(),
+                2 => Some(&entry.v2),
+                _ => None,
+            };
+            let Some((size, value)) = selected else {
+                next = entry.sequence;
+                continue;
+            };
+            if events.len() == limit {
                 break;
             }
-            bytes += size;
-            next = *seq;
-            events.push(value);
+            if bytes.saturating_add(*size) > PAGE_BYTES {
+                break;
+            }
+            bytes += *size;
+            next = entry.sequence;
+            events.push(value.clone());
         }
         Ok(json!({"events":events,"next":next,"has_more":next.saturating_add(1)<self.next}))
     }
@@ -266,8 +362,10 @@ struct Session {
     initialized: bool,
     session_rpc: bool,
     live_events: bool,
+    live_event_version: u8,
     approval: bool,
     history: bool,
+    history_version: u8,
     result_pages: bool,
     activity_pages: bool,
     background: bool,
@@ -284,8 +382,10 @@ impl Session {
             initialized: false,
             session_rpc: false,
             live_events: false,
+            live_event_version: 1,
             approval: false,
             history: false,
+            history_version: 1,
             result_pages: false,
             activity_pages: false,
             background: false,
@@ -338,9 +438,11 @@ impl Session {
             }
             let allowed = [
                 SESSION_CAP,
-                EVENT_CAP,
+                EVENT_CAP_V1,
+                EVENT_CAP_V2,
                 APPROVAL_CAP,
-                HISTORY_CAP,
+                HISTORY_CAP_V1,
+                HISTORY_CAP_V2,
                 RESULT_CAP,
                 ACTIVITY_DETAIL_CAP,
             ];
@@ -358,15 +460,23 @@ impl Session {
             };
             self.session_rpc = has(SESSION_CAP);
             // No orphan delivery capabilities without the owner session contract.
-            self.live_events = self.session_rpc && has(EVENT_CAP);
+            let live_v1 = self.session_rpc && has(EVENT_CAP_V1);
+            let live_v2 = self.session_rpc && has(EVENT_CAP_V2);
+            self.live_events = live_v1 || live_v2;
+            self.live_event_version = if live_v2 { 2 } else { 1 };
             self.approval = self.session_rpc && has(APPROVAL_CAP);
-            self.history = self.session_rpc && has(HISTORY_CAP);
+            let history_v1 = self.session_rpc && has(HISTORY_CAP_V1);
+            let history_v2 = self.session_rpc && has(HISTORY_CAP_V2);
+            self.history = history_v1 || history_v2;
+            self.history_version = if history_v2 { 2 } else { 1 };
             self.activity_pages = self.session_rpc && has(ACTIVITY_DETAIL_CAP);
             self.result_pages = self.session_rpc && has(RESULT_CAP);
             if p.required_capabilities.iter().any(|name| {
-                (name == EVENT_CAP && !self.live_events)
+                (name == EVENT_CAP_V1 && !live_v1)
+                    || (name == EVENT_CAP_V2 && !live_v2)
                     || (name == APPROVAL_CAP && !self.approval)
-                    || (name == HISTORY_CAP && !self.history)
+                    || (name == HISTORY_CAP_V1 && !history_v1)
+                    || (name == HISTORY_CAP_V2 && !history_v2)
                     || (name == ACTIVITY_DETAIL_CAP && !self.activity_pages)
                     || (name == RESULT_CAP && !self.result_pages)
             }) {
@@ -377,9 +487,11 @@ impl Session {
                 .into_iter()
                 .zip([
                     self.session_rpc,
-                    self.live_events,
+                    live_v1,
+                    live_v2,
                     self.approval,
-                    self.history,
+                    history_v1,
+                    history_v2,
                     self.result_pages,
                     self.activity_pages,
                 ])
@@ -501,7 +613,7 @@ impl Session {
                     .chat
                     .as_ref()
                     .ok_or(rpc::Fault::State("thread_not_attached"))?;
-                rpc::history_page(chat, &mut self.history_cursors, p)
+                rpc::history_page(chat, &mut self.history_cursors, p, self.history_version)
             }
             C::ThreadList(p) => {
                 self.idle()?;
@@ -620,7 +732,8 @@ impl Session {
                     return Err(rpc::Fault::State("capability_not_negotiated"));
                 }
                 self.check_thread(p.thread_id)?;
-                self.replay.page(p.epoch, p.after, p.limit)
+                self.replay
+                    .page(p.epoch, p.after, p.limit, self.live_event_version)
             }
         }
     }
@@ -638,8 +751,10 @@ impl Session {
         let id = active.id;
         Ok(match message {
             worker::Observation::Event(event) if self.live_events => {
-                let value = self.replay.push(thread, id, *event)?;
-                Some(rpc::notification("event", value))
+                let sequence = self.replay.push(thread, id, *event)?;
+                self.replay
+                    .value(sequence, self.live_event_version)
+                    .map(|value| rpc::notification("event", value))
             }
             worker::Observation::Event(_) => None,
             worker::Observation::Approval(p) => {
@@ -869,20 +984,100 @@ mod tests {
         }
         assert_eq!(replay.events.len(), REPLAY_COUNT);
         assert!(matches!(
-            replay.page(replay.epoch, 0, 1),
+            replay.page(replay.epoch, 0, 1, 2),
             Err(rpc::Fault::State("cursor_expired"))
         ));
         assert!(matches!(
-            replay.page(Uuid::new_v4(), 1, 1),
+            replay.page(Uuid::new_v4(), 1, 1, 2),
             Err(rpc::Fault::State("cursor_expired"))
         ));
         assert!(matches!(
-            replay.page(replay.epoch, replay.next, 1),
+            replay.page(replay.epoch, replay.next, 1, 2),
             Err(rpc::Fault::Invalid)
         ));
-        let row = replay.page(replay.epoch, 1, 1).ok().unwrap();
+        let row = replay.page(replay.epoch, 1, 1, 2).ok().unwrap();
         assert_eq!(row["next"], 2);
         assert_eq!(row["events"][0]["sequence"], 2);
         assert_eq!(row["has_more"], true);
+    }
+
+    #[test]
+    fn replay_projects_v2_question_events_without_breaking_v1_consumers() {
+        use rejentt::streaming::{ToolPresentationDetail, ToolProgressPhase};
+
+        let mut replay = Replay::new();
+        let thread = Uuid::new_v4();
+        let invocation = Uuid::new_v4();
+        let waiting = replay
+            .push(
+                thread,
+                invocation,
+                StreamEnvelope {
+                    version: 2,
+                    sequence: 1,
+                    event: StreamEvent::TaskToolProgress {
+                        session_id: "session".into(),
+                        task_id: "task".into(),
+                        turn_id: "turn".into(),
+                        invocation_id: "invoke".into(),
+                        tool_call_id: None,
+                        operation: "ask_user".into(),
+                        phase: ToolProgressPhase::AwaitingUser,
+                        elapsed_ms: 10,
+                        run_id: None,
+                        detail: None,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(replay.value(waiting, 1).is_none());
+        assert_eq!(
+            replay.value(waiting, 2).unwrap()["event"]["phase"],
+            "awaiting_user"
+        );
+
+        let detail: ToolPresentationDetail = serde_json::from_value(json!({
+            "kind":"agent_question",
+            "question":{"text":"Which label?","clipped":false},
+            "status":"answered",
+            "answer":{"text":"Short","clipped":false}
+        }))
+        .unwrap();
+        let answered = replay
+            .push(
+                thread,
+                invocation,
+                StreamEnvelope {
+                    version: 2,
+                    sequence: 2,
+                    event: StreamEvent::TaskToolProgress {
+                        session_id: "session".into(),
+                        task_id: "task".into(),
+                        turn_id: "turn".into(),
+                        invocation_id: "invoke".into(),
+                        tool_call_id: None,
+                        operation: "ask_user".into(),
+                        phase: ToolProgressPhase::Completed,
+                        elapsed_ms: 42,
+                        run_id: None,
+                        detail: Some(detail),
+                    },
+                },
+            )
+            .unwrap();
+        let v1 = replay.value(answered, 1).unwrap();
+        assert_eq!(v1["event"]["version"], 1);
+        assert!(v1["event"]["detail"].is_null());
+        assert_eq!(v1["event"]["sequence"], 1);
+        let v2 = replay.value(answered, 2).unwrap();
+        assert_eq!(v2["event"]["version"], 2);
+        assert_eq!(v2["event"]["detail"]["kind"], "agent_question");
+
+        let legacy_page = replay.page(replay.epoch, 0, 8, 1).ok().unwrap();
+        assert_eq!(legacy_page["next"], 2);
+        assert_eq!(legacy_page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(legacy_page["events"][0]["event"]["sequence"], 1);
+        let current_page = replay.page(replay.epoch, 0, 8, 2).ok().unwrap();
+        assert_eq!(current_page["events"].as_array().unwrap().len(), 2);
     }
 }

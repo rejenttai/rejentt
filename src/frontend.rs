@@ -26,6 +26,9 @@ pub const FRONTEND_PROTOCOL_VERSION: u16 = 1;
 /// Capability for bounded, metadata-only TaskSession history pages.
 pub const TASK_HISTORY_CAPABILITY: &str = "rejentt.task-history.v1";
 
+/// Version 2 adds the provider-exposed Agent question activity category.
+pub const TASK_HISTORY_CAPABILITY_V2: &str = "rejentt.task-history.v2";
+
 /// Capability for a metadata-only point-in-time task snapshot.
 pub const TASK_SNAPSHOT_CAPABILITY: &str = "rejentt.task-snapshot.v1";
 
@@ -175,6 +178,7 @@ pub struct FrontendSavedTask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrontendProtocol {
     task_history: bool,
+    task_history_v2: bool,
     task_snapshot: bool,
     terminal_outcome: bool,
 }
@@ -194,6 +198,7 @@ impl FrontendProtocol {
             !matches!(
                 *name,
                 TASK_HISTORY_CAPABILITY
+                    | TASK_HISTORY_CAPABILITY_V2
                     | TASK_SNAPSHOT_CAPABILITY
                     | TASK_TERMINAL_OUTCOME_CAPABILITY
             )
@@ -202,7 +207,11 @@ impl FrontendProtocol {
         }
         Ok(Self {
             task_history: required.contains(&TASK_HISTORY_CAPABILITY)
-                || optional.contains(&TASK_HISTORY_CAPABILITY),
+                || optional.contains(&TASK_HISTORY_CAPABILITY)
+                || required.contains(&TASK_HISTORY_CAPABILITY_V2)
+                || optional.contains(&TASK_HISTORY_CAPABILITY_V2),
+            task_history_v2: required.contains(&TASK_HISTORY_CAPABILITY_V2)
+                || optional.contains(&TASK_HISTORY_CAPABILITY_V2),
             task_snapshot: required.contains(&TASK_SNAPSHOT_CAPABILITY)
                 || optional.contains(&TASK_SNAPSHOT_CAPABILITY),
             terminal_outcome: required.contains(&TASK_TERMINAL_OUTCOME_CAPABILITY)
@@ -216,6 +225,10 @@ impl FrontendProtocol {
 
     pub fn supports_task_history(&self) -> bool {
         self.task_history
+    }
+
+    pub fn supports_task_history_v2(&self) -> bool {
+        self.task_history_v2
     }
 
     pub fn supports_task_snapshot(&self) -> bool {
@@ -363,7 +376,97 @@ impl FrontendProtocol {
         if !self.task_history {
             return Err(FrontendHistoryError::CapabilityNotNegotiated);
         }
-        prepare_live_task_history_page(session, task_id, after, limit_per_log)
-            .map_err(FrontendHistoryError::History)
+        let page = prepare_live_task_history_page(session, task_id, after, limit_per_log)
+            .map_err(FrontendHistoryError::History)?;
+        Ok(if self.task_history_v2 {
+            page
+        } else {
+            page.without_agent_question_records()
+        })
+    }
+}
+
+#[cfg(test)]
+mod history_capability_tests {
+    use super::*;
+    use crate::{
+        streaming::{EventSink, StreamEmitter, StreamEnvelope, StreamEvent},
+        task_lifecycle::{TaskActivityKind, TurnActivitySummary, TurnOutcome},
+    };
+    use std::convert::Infallible;
+
+    #[derive(Default)]
+    struct Sink(Vec<StreamEnvelope>);
+
+    impl EventSink for Sink {
+        type Error = Infallible;
+
+        fn send(&mut self, event: &StreamEnvelope) -> Result<(), Self::Error> {
+            self.0.push(event.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn task_history_v2_adds_question_activity_and_v1_acknowledges_it_without_unknown_kind() {
+        let mut session = TaskSession::new();
+        let task = session.create_task("PRIVATE_QUESTION_GOAL");
+        let task_id = task.id();
+        task.transition(TaskState::Running).unwrap();
+        let turn_id = task.create_turn().unwrap();
+        task.transition_turn(turn_id, TurnState::Running).unwrap();
+        session
+            .complete_turn_with_activity(
+                task_id,
+                turn_id,
+                TurnOutcome::Success {
+                    result: "completed".into(),
+                },
+                &[TurnActivitySummary::AgentQuestion],
+            )
+            .unwrap();
+
+        let v1 =
+            FrontendProtocol::negotiate(FRONTEND_PROTOCOL_VERSION, &[TASK_HISTORY_CAPABILITY], &[])
+                .unwrap();
+        let v2 = FrontendProtocol::negotiate(
+            FRONTEND_PROTOCOL_VERSION,
+            &[TASK_HISTORY_CAPABILITY_V2],
+            &[],
+        )
+        .unwrap();
+        assert!(!v1.supports_task_history_v2());
+        assert!(v2.supports_task_history_v2());
+
+        let mut old_sink = StreamEmitter::new(Sink::default());
+        let old_progress = v1
+            .prepare_task_history(&session, task_id, None, 8)
+            .unwrap()
+            .deliver(&mut old_sink)
+            .unwrap();
+        let old_events = old_sink.into_inner().0;
+        assert!(!old_events.iter().any(|event| matches!(
+            &event.event,
+            StreamEvent::TaskActivityRecorded {
+                kind: TaskActivityKind::AgentQuestion,
+                ..
+            }
+        )));
+        assert_eq!(old_progress.acknowledged.activity_position(), 1);
+
+        let mut current_sink = StreamEmitter::new(Sink::default());
+        let current_progress = v2
+            .prepare_task_history(&session, task_id, None, 8)
+            .unwrap()
+            .deliver(&mut current_sink)
+            .unwrap();
+        assert!(current_sink.into_inner().0.iter().any(|event| matches!(
+            &event.event,
+            StreamEvent::TaskActivityRecorded {
+                kind: TaskActivityKind::AgentQuestion,
+                ..
+            }
+        )));
+        assert_eq!(current_progress.acknowledged.activity_position(), 1);
     }
 }

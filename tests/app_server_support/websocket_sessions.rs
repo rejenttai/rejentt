@@ -3,7 +3,7 @@
 use crate::session_stdio::{Ollama, FIXTURE_LOCK};
 use crate::websocket_client::{
     assert_handshake_rejected, initialized, valid_transport_boundary, LocalServer, Peer, APPROVAL,
-    HISTORY, LIVE, SESSION, WAIT,
+    HISTORY, HISTORY_V2, LIVE, LIVE_V2, SESSION, WAIT,
 };
 use serde_json::{json, Value};
 use std::process::{Command, Stdio};
@@ -20,6 +20,32 @@ fn grant(owner: &mut Peer, thread: &Value, role: &str) -> (Value, String) {
 
 fn start(peer: &mut Peer, thread: &Value, text: &str) -> Value {
     peer.result("turn/start", json!({"thread_id":thread,"text":text}))["invocation_id"].clone()
+}
+
+#[test]
+fn installed_websocket_negotiates_v2_event_and_history_capabilities() {
+    let _lock = FIXTURE_LOCK.lock().unwrap();
+    let fixture = Ollama::new();
+    let mut server = LocalServer::launch(
+        fixture.workspace.path(),
+        fixture.config.path(),
+        "read",
+        &["--port", "0"],
+    );
+    let mut owner = initialized(server.address, &server.token, &[LIVE_V2, HISTORY_V2]);
+    let thread = owner.result("thread/start", json!({}));
+    let page = owner.result(
+        "event/read",
+        json!({
+            "thread_id":thread["thread_id"],"epoch":thread["epoch"],"after":0,"limit":1,
+        }),
+    );
+    assert_eq!(page["events"], json!([]));
+    assert_eq!(page["next"], 0);
+    owner.result("thread/close", json!({"thread_id":thread["thread_id"]}));
+    owner.result("server/shutdown", json!({}));
+    drop(owner);
+    server.close();
 }
 
 #[test]
