@@ -4,80 +4,123 @@ Status: local planner and gate tests pass; new revisions still require exact-hea
 
 ## Architecture
 
-`Verify` is the blocking PR gate and the comprehensive post-merge workflow. Its existing `plan-platforms` job is the sole authority for selecting platform, native MXC, OpenTUI, and release-profile checks. `verify` remains the aggregate gate and rejects failed, cancelled, missing, or unexpectedly skipped selected jobs. The planner records intentionally unselected work as `NOT_RUN`; it does not call it a pass.
+`Verify` keeps the stable `verify` aggregate gate and owns the platform matrix.
+The shared [CI inventory](../ci-workflows.json) registers every workflow, job,
+runner, toolchain, input, dependency and stable check identity. Both the
+existing `plan-draft-ci.py` planner and the evidence adapter validate this
+inventory. An unregistered workflow/job, missing input declaration, unresolved
+matrix check name, invalid dependency or cycle fails the planner contract.
 
-For pull requests, the planner checks out the exact GitHub merge revision and uses the event's base and head commits. It requires the merge commit to have those exact parents and compares the exact base tree with the actual tested merge tree. This excludes base-only updates already in the tested base while retaining changes introduced by the merge. The planner uses the declared local Cargo graph (including target-conditional and optional path dependencies) to record affected packages and their transitive consumers. Missing Cargo metadata or ownership widens verification rather than silently narrowing it. The planner parses additions, modifications, deletions, and both sides of renames. Invalid revisions, unavailable commit trees, malformed diff records, or unknown paths select the broad fallback. A two-commit checkout provides both parent trees without transferring the full repository history.
+For pull requests, Verify checks out the exact base/head merge. It reads both
+parents and the actual Git tree diff, including additions, deletions and both
+sides of renames. The inventory graph maps changes to job inputs and closes
+impact over declared dependencies. Verify uses that graph to select its
+platform matrix; its existing component planner still decides which TUI and
+release-profile checks apply inside a selected platform job. The registry
+selects native qualification jobs from their declared inputs. The
+full Cargo manifests, lockfiles, feature configuration, source, fixtures,
+scripts, vendored inputs and CI workflow/action files are registered as inputs.
+Unknown paths, malformed diffs or missing history widen the plan to full
+verification. Existing product documentation files are listed individually as
+non-verification inputs. A new documentation or fixture path remains unknown
+until a job declares it. Third-party license changes remain inputs to Audit,
+release packaging and installation.
 
-The mapping accounts for modules and their integration boundaries:
+Each job lane gets a fingerprint over tracked input blob identities and modes,
+shared workflow/action code, runner contract, toolchain, matrix values and
+fingerprints of declared prerequisite outputs. Reuse also requires the same
+repository, workflow, event type, exact check identity, successful job result,
+authenticated workflow-run source SHA, exact tested checkout SHA, attempt
+provenance and a compatible GitHub-hosted runner image and installed compiler.
+Evidence is stored as immutable versioned attempt and success receipts. A
+newer failed attempt invalidates an older success. Missing,
+expired, mismatching, malformed, incompatible or unavailable evidence schedules
+execution. Build-output consumers verify that referenced artifacts still exist
+in the trusted producer run before reuse. An unavailable artifact therefore
+causes a producer rebuild and dependent verification, not a skipped pass.
 
-| Change impact | Blocking PR selection |
+The runtime report distinguishes executed work from validated reused evidence.
+Jobs outside the selected change scope are unaffected; failed commands remain
+failed, and unavailable evidence causes execution. Windows MXC and
+delegated-cgroup scoped-network checks run only when their registered source
+inputs are affected, and they acquire fresh host state on every selected run
+because WFP, systemd delegation and cgroup capabilities are dynamic. Their
+recorded prior results cannot replace current host admission assertions.
+
+## Workflow coverage
+
+| Workflow | Incremental behavior | Authorization and stable checks |
+| --- | --- | --- |
+| Verify | Registry-driven changed-job and platform-lane selection; exact per-lane evidence reuse; native WFP and cgroup checks run fresh; aggregate `verify` remains authoritative. | Required `verify` identity, all three Linux/macOS/Windows lanes for non-draft code changes, and manual release qualification remain. |
+| MSRV, Coverage, CodeQL, Audit | Each job validates the shared graph and reuses only compatible job evidence. Audit and CodeQL evidence expires after 24 hours. | Existing `msrv`, `coverage`, CodeQL and `audit` identities remain; scheduled security runs remain enabled. |
+| Ubuntu installation | Build and test are separate jobs. The test fingerprint includes the exact immutable candidate artifact from the build job. | The `rehearse-local-install` aggregate requires both successful execution or validated reuse. |
+| OpenTUI and native resource qualification | Registered with exact matrix/input contracts. OpenTUI records each explicitly admitted lane. Native resource suites keep their reviewed workflow inputs and candidate checks. | Manual and narrowly scoped qualification triggers remain explicit; they are not made automatic by the inventory. |
+| Runner recovery and completion signal | Recovery remains a one-time API-verified retry for a proven, unstarted runner failure. Completion reports only exact-head registered checks. | Recovery keeps its trusted default-branch code and write permission boundary; post-merge and PR signals stay separate. |
+
+## Inventory-to-implementation coverage
+
+The registry currently validates 10 workflow files, 17 declared jobs and 21
+expanded job instances. Its exact workflow/job inventory rejects unregistered
+jobs. The input globs and dependencies are the planner contract; changed paths
+that match no declared verification input trigger conservative full
+verification.
+
+| Registered job | Current implementation |
 | --- | --- |
-| Markdown product documentation only | Planner and patch checks; no product platform, MXC, TUI, or release-profile jobs |
-| Non-authority CLI, providers, and streaming | Linux and Windows plus TUI integration and previews; no Windows MXC or release-profile bundle when unrelated |
-| App Server and shared execution contracts, Core, Harness and Tools | Broad native verification, TUI and release checks (these are execution and authorization boundaries) |
-| OpenTUI source, tests, or packaging | Linux and Windows, OpenTUI tests and previews, and release bundles |
-| Linux-only sandbox implementation | Linux tests, TUI integration, and release-profile sandbox checks |
-| Windows-only sandbox implementation | Windows tests, TUI preview, native MXC/WFP qualification, and Windows release bundle |
-| Shared sandbox, workspace safety, permissions, dependencies, Cargo inputs, workflow/policy files, or unknown impact | Broad Linux and Windows verification; native MXC, OpenTUI, and release-profile checks |
+| `verify.yml::plan-platforms` | Runs for each Verify event, checks the registry and exact PR merge diff, and emits matrix and native-selection outputs. |
+| `verify.yml::verify-platforms` (Linux, macOS, Windows) | Per-lane evidence check and receipt; compatible lane evidence can be reused. All declared platform source inputs invalidate their affected lanes. |
+| `verify.yml::verify-scoped-network-native` | Runs when its registered Linux/native inputs are affected; performs fresh host qualification and never reuses host evidence. |
+| `verify.yml::verify-windows-native-mxc` | Runs when registered Windows/native inputs are affected; preserves the existing exact WFP and cleanup assertions and always performs fresh host qualification. |
+| `verify.yml::qualify-managed-connect` | Explicit manual qualification remains outside automatic PR selection. |
+| `verify.yml::verify` | Always evaluates selected job results and remains the required aggregate check. |
+| `msrv.yml::msrv` | Shared evidence check and receipt cover the current whole MSRV job. |
+| `coverage.yml::coverage` | Shared evidence check and receipt cover the current whole coverage job. |
+| `codeql.yml::analyze` | Shared evidence check and receipt; security evidence expires after 24 hours. |
+| `audit.yml::audit` | Shared evidence check and receipt; audit evidence expires after 24 hours. |
+| `ubuntu-local-install.yml::build-install-candidate` | Independently reusable build evidence carries the immutable archive ID, digest, source and environment identity. |
+| `ubuntu-local-install.yml::test-install-candidate` | Separate test evidence binds to the exact build artifact; test-only changes can retain a valid producer. |
+| `ubuntu-local-install.yml::rehearse-local-install` | Always checks both producer and consumer results under the existing stable gate. |
+| `opentui-no-video-qualification.yml::native-candidate` (Linux, macOS, Windows) | Explicitly admitted qualification lanes record results; automatic path impact does not authorize them. |
+| `native-resource-qualification.yml::linux-resource` | Manual candidate/suite qualification keeps its reviewed revision and suite inputs. |
+| `verify-runner-recovery.yml::recover` | Operational, authenticated single-retry policy; not reused as product verification evidence. |
+| `ci-completion-signal.yml::signal` | Operational completion reporting over exact registered check identities. |
 
-Documentation accompanying one known component preserves that component’s selection. Changes spanning different code components use the broad full scope. Full means Linux and Windows, native MXC, TUI and release checks (with macOS tracked under the current pause), not a partial plan. The aggregate requires a known scope, a unique valid platform array and matching expanded matrix, and exact scope-specific check requirements. Only an explicitly valid docs plan (or separately identified Draft advisory) may select no product platforms. A platform-specific sandbox change does not silently claim native verification on the paused macOS runner. The summary identifies macOS as `NOT_RUN`. Windows MXC continues to run on the supported Windows 11 ARM64 runner with its existing host-state capture, native assertions, cleanup, and unchanged-host verification. The planner and step-outcome checker have offline regression tests in `tests/test_ci_impact_plan.py`, `tests/test_ci_step_selection.py`, and `tests/test_verify_platform_plan.py`.
+This checkpoint does not yet satisfy every Issue #183 acceptance item. The
+Verify platform job and MSRV job still contain multiple suites inside one
+retryable job, so their internal compile/test units are not independently
+reused. Exact-head non-draft behavior across hosted runners, a matched wall-time
+and runner-minute comparison, and independent exact-head review remain
+unverified. The PR stays Draft until those applicable requirements are closed.
 
-Draft PRs use the separate `verify-draft` aggregate. They run formatting, whitespace, and planner/gate regressions without product platform or native checks. Moving a PR to Ready for Review and each later head update rerun the blocking gate against the current exact base/head pair. Superseded runs are cancelled only within the same PR.
+Non-draft code changes and main pushes include Linux, macOS and Windows in the
+platform plan. Documentation-only changes can skip product platform jobs.
+Draft PRs retain the separate advisory `verify-draft` identity and do not claim
+platform, MSRV, Coverage, CodeQL or installation evidence. Audit still runs on
+every PR. Moving a PR to Ready for Review and changing its base or head
+recomputes the exact diff. Release-profile and native resource qualification
+remain comprehensive and preserve their existing manual authorization.
 
-Main pushes keep broad post-merge verification: Linux and Windows, native MXC, TUI, and release-profile checks. The existing macOS pause remains in effect for ordinary PR and main runs. A manual run with `full_platforms: true` runs Linux, macOS, and Windows plus the release qualification checks; it publishes the separate `verify-manual` check and cannot satisfy the PR's `verify` status. The existing independent MSRV, Coverage, CodeQL, Audit, and installation workflows keep their current triggers and check identities. All current workflow definitions are registered in [the CI inventory](../ci-workflows.json) with a responsible area, tier and selection contract; Verify fails on missing or unregistered definitions, including in Draft. Register future verification workflows explicitly before changing their coverage. Operational or explicit qualification triggers are not automatically enabled by the inventory. This is inventory validation, not a claim that independent checks already use the shared selector. Completion signals and targeted runner recovery remain unchanged.
+The existing Cargo cache remains keyed by locked dependencies and platform.
+The installation build is split from installation testing, and failed jobs can
+be rerun without intentionally rebuilding a compatible producer artifact.
+Evidence retention is 30 days by default; security audit and CodeQL evidence
+uses a 24-hour limit. Runner-image or toolchain changes invalidate reuse.
 
-## Performance and cache policy
+## Verification status and measurement
 
-Linux and Windows platform jobs remain parallel and keep the repository's existing Cargo registry/build-artifact cache and key. Baseline run [52101120169](https://github.com/rejenttai/rejentt/actions/runs/52101120169) took about 50 minutes on the Windows platform job, 28 minutes on native MXC, and 19 minutes on Linux, for about 98 runner minutes across those jobs. The OpenTUI preview and release-bundle steps took about 18 and 24 minutes on Windows. These are one-run measurements, not guarantees.
+The local planner fixture `docs/third-party-licenses.md` uses a full-run
+baseline of 14 automatic verification job instances. With compatible prior
+receipts, the registry plan executes 9 jobs, reuses 3, and marks 2 dynamic host
+checks unaffected (35.7% fewer job executions for that fixture). The planner
+test covers changed source, deletion, rename, missing evidence, dependency
+propagation, failed attempts, artifact expiry/tampering, matrix selection and
+unknown-input fallback. This is a controlled local planning measurement, not a
+hosted CI timing or a measured runner-minute reduction.
 
-This change leaves the verified cache in place because available evidence shows a cache hit and does not establish that a new cache layer would improve either compilation time or total runner consumption. Cargo compilation remains in existing platform jobs; no additional build system or test sharding is introduced. CI-policy, dependency, sandbox, and uncertain changes retain the expensive checks. Non-authority CLI, provider, and streaming changes retain TUI integration checks but omit unrelated release-profile bundles. The shared execution and App Server paths retain native and release checks. Actual exact-head PR and manual-run timings should be recorded here after Actions evidence is available; local unit-test timing is not a CI performance result.
-
-In the already-observed [ready PR run 52126512329](https://github.com/rejenttai/rejentt/actions/runs/52126512329), Windows took about 31m24s, native MXC 29m16s and Linux 23m29s. The Windows [job log](https://github.com/rejenttai/rejentt/actions/runs/52126512329/job/161183321586) attributes about 11m16s to debug/MSRV preview and 14m to release bundle verification. Debug and release are different Cargo profiles; do not reuse their binaries across profiles. Windows now qualifies the pinned no-video native archive once per selected bundle-build invocation, using a fresh private stage, with archive/header/notice digests checked before and after each Rust profile build. Both Rust profiles remain independently compiled and linked, with separate preview and release smoke-test outcomes. The previous run qualified the same pinned native inputs twice (about 6m31s and 5m46s); this is the measured opportunity, not a claimed speedup. The new pipeline requires actual Windows CI. No prebuilt archive, previous-run output, or test evidence is reused. The [full-platform run 52126556369](https://github.com/rejenttai/rejentt/actions/runs/52126556369) had successful platform jobs but a failing manual aggregate due to missing unverified-platform output wiring. Those are historical measurements, not evidence that the current head passes or is faster.
-
-OpenCode's [affected test workflow](https://github.com/anomalyco/opencode/blob/dev/.github/workflows/check-test.yml) and [Rust client workflow](https://github.com/anomalyco/opencode/blob/dev/.github/workflows/check-cli-rs.yml) separate fast PR checks from wider integration jobs. The same principle applies here without introducing another build tool or deferring affected trust-boundary checks. Compare like-for-like workloads and cache states before adopting artifact sharing, splitting or sharding.
-
-## Codex mechanisms reviewed
-
-The implementation reuses the relevant architecture patterns from OpenAI Codex while retaining Rejentt's Cargo workflow and security gates:
-
-- [Blocking CI](https://github.com/openai/codex/blob/b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e/.github/workflows/blocking-ci.yml) and [post-merge CI](https://github.com/openai/codex/blob/b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e/.github/workflows/postmerge-ci.yml) keep blocking and broader verification entrypoints distinct.
-- [Rust CI change detection](https://github.com/openai/codex/blob/b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e/.github/workflows/rust-ci.yml) selects downstream checks from changed areas and aggregates relevant jobs.
-- [Full Rust CI](https://github.com/openai/codex/blob/b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e/.github/workflows/rust-ci-full.yml) retains broad platform and release coverage. Rejentt keeps its existing cache and parallel Cargo jobs because current measurements do not support adding a second compiler cache or shards.
-
-## Independent installation verification
-
-The Ubuntu local installation rehearsal retains its existing PR and manual
-triggers and its existing aggregate check name, `rehearse-local-install`.
-It separates candidate compilation from actual installation verification.
-The build job publishes an immutable same-run archive with the exact source
-revision, archive SHA-256, and OS/architecture/libc/toolchain fingerprint.
-The installation job downloads by the producer's artifact ID, verifies
-these inputs, restores the executable bundle, and executes the unchanged
-installation smoke script. It fetches locked Cargo sources on its own runner
-because the notice audit and standalone helper rebuild require them.
-The optional paired stock comparison remains on the build runner so the
-comparison is not split across different hosts. The aggregate rejects any
-missing, failed or skipped required child job.
-
-This is an initial independently retryable lane, not cross-commit reuse:
-a new PR head still requires the applicable existing checks. A failed
-installation job can be retried within the same workflow run without
-intentionally rebuilding the candidate, provided the producing artifact and
-its outputs remain available and compatible. Expired or mismatching inputs
-fail closed. Native hosted verification and a targeted rerun demonstration
-are required before claiming success or a measured saving.
-
-The intended next stage is automatic job-level impact selection on every
-PR and head update, with a single dependency registry, transitive impact
-closure, complete per-job input identities, trusted evidence provenance,
-and conservative fallback for unknown inputs. New jobs must register their
-inputs and prerequisites rather than requiring per-PR manual selection.
-This stage does not change current merge protection, license/security
-requirements or full-platform release qualification.
-
-## Required delivery evidence
-
-The aggregate passes only when planning succeeds and every selected job succeeds. The exact PR head must also complete the existing required workflows and receive independent review under repository policy. Manual and post-merge runs are separate evidence and cannot replace a PR-head result. This PR remains subject to existing branch protection; it does not change repository permissions, policy, approvals, or merge state.
+The exact-head GitHub Actions behavior, cross-platform artifact reuse,
+runner-minute reduction and independent review remain pending. A review-ready
+pull request run is required to record those results. Draft-only and local
+results are not claimed as completed product CI qualification.
 
 ## Explicit Linux resource qualification
 

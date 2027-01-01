@@ -113,15 +113,16 @@ jobs:
                     $numbers[0:13] == [range(1; 14)]) and
                   ([.steps[] | [.name, .conclusion]] == $expected);
                 if (.jobs | type == "array") and
-                   .total_count == (.jobs | length) and
-                   ((.total_count == 6) or (.total_count == 7 and one("verify-platforms (macos-15, false)"; "success"))) and
+                   .total_count == (.jobs | length) and .total_count == 8 and
                    (all(.jobs[]; .run_id == $run and (if has("run_attempt") then .run_attempt == 1 else true end) and .head_sha == $head and
                        (.id | type == "number") and .id > 0 and .id == (.id | floor))) and
                    ([.jobs[].id] | unique | length) == .total_count and
                    one("plan-platforms"; "success") and
                    one("First-party CONNECT / native Linux"; "skipped") and
                    one("verify-platforms (ubuntu-22.04, true)"; "success") and
+                   one("verify-platforms (macos-15, false)"; "success") and
                    one("verify-platforms (windows-latest, false)"; "success") and
+                   one("verify-scoped-network-native"; "success") and
                    one("verify"; "failure") and
                    one("verify-windows-native-mxc"; "failure")
                 then [.jobs[] | select(.name == "verify-windows-native-mxc" and timeout_steps) | .id] |
@@ -139,13 +140,15 @@ jobs:
             job=$(jq -r '
             def one($name; $result):
               [.jobs[] | select(.name == $name and .status == "completed" and .conclusion == $result)] | length == 1;
-            # Accept the legacy full matrix or the new full matrix with a
-            # successful planner; a Linux-only run cannot enter this branch.
-            if ((.total_count == 4 and (.jobs | length) == 4) or
-                (.total_count == 5 and (.jobs | length) == 5 and
-                 one("plan-platforms"; "success"))) and
+            # Only retry an isolated macOS runner-admission cancellation after
+            # every other required platform and native host check succeeded.
+            if .total_count == 8 and (.jobs | length) == 8 and
+               one("plan-platforms"; "success") and
+               one("First-party CONNECT / native Linux"; "skipped") and
                one("verify-platforms (ubuntu-22.04, true)"; "success") and
                one("verify-platforms (windows-latest, false)"; "success") and
+               one("verify-scoped-network-native"; "success") and
+               one("verify-windows-native-mxc"; "success") and
                one("verify"; "failure")
             then
               [.jobs[] | select(

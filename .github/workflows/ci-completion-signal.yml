@@ -2,7 +2,7 @@ name: CI completion signal
 
 on:
   workflow_run:
-    workflows: [Verify, MSRV, Coverage, CodeQL, Audit]
+    workflows: [Verify, MSRV, Coverage, CodeQL, Audit, Ubuntu local install rehearsal]
     types: [completed]
 
 permissions: {}
@@ -16,8 +16,7 @@ jobs:
     if: >-
       github.event.workflow_run.head_repository.id == github.event.repository.id &&
       (github.event.workflow_run.event == 'pull_request' ||
-      (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.name != 'Audit'))
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -43,6 +42,8 @@ jobs:
               "verify": "github-actions",
               "msrv": "github-actions",
               "coverage": "github-actions",
+              "audit": "github-actions",
+              "rehearse-local-install": "github-actions",
               # The aggregate verify gate requires the planner and every
               # selected platform job. Unselected jobs do not exist.
               # Manual Verify uses a separate verify-manual check name.
@@ -55,6 +56,8 @@ jobs:
               "MSRV": ".github/workflows/msrv.yml",
               "Coverage": ".github/workflows/coverage.yml",
               "CodeQL": ".github/workflows/codeql.yml",
+              "Audit": ".github/workflows/audit.yml",
+              "Ubuntu local install rehearsal": ".github/workflows/ubuntu-local-install.yml",
           }
 
           FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
@@ -132,8 +135,7 @@ jobs:
                           f"{label}: **{run['name']} {outcome}** for `{head[:7]}` "
                           f"(workflow run {run_id}, attempt {attempt}).")
               elif run.get("name") == "Audit":
-                  # Audit is path-filtered. Report its own result without making
-                  # an absent Audit a permanent blocker for unrelated PRs.
+                  # Preserve the audit-specific result alongside the exact-head CI verdict.
                   if (run.get("path") != ".github/workflows/audit.yml"
                           or run.get("status") != "completed"
                           or not run.get("conclusion")):

@@ -1,0 +1,359 @@
+"""Exercise the shared workflow/job registry at its public planning seam."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("ci_job_plan", ROOT / "scripts/ci_job_plan.py")
+PLAN = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PLAN)
+
+
+class WorkflowRegistryTests(unittest.TestCase):
+    def test_registry_covers_every_workflow_and_job(self):
+        registry = PLAN.load_registry(ROOT)
+        self.assertEqual(registry["version"], 2)
+        self.assertEqual(set(registry["workflows"]), {
+            path.name for path in (ROOT / ".github/workflows").glob("*.yml")
+        })
+        verify_jobs = registry["workflows"]["verify.yml"]["jobs"]
+        self.assertEqual(set(verify_jobs), {
+            "plan-platforms", "qualify-managed-connect", "verify-platforms",
+            "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
+        })
+
+    def test_unregistered_future_job_blocks_the_contract(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/coverage.yml"
+            workflow.write_text(workflow.read_text() + "\n  future-check:\n    runs-on: ubuntu-latest\n    steps: []\n")
+            with self.assertRaisesRegex(ValueError, "unregistered/missing jobs"):
+                PLAN.load_registry(root)
+
+    def test_incomplete_or_cyclic_job_inputs_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            registry_path = root / ".github/ci-workflows.json"
+            manifest = json.loads(registry_path.read_text())
+            verify = manifest["workflows"]["verify.yml"]["jobs"]
+            verify["verify-platforms"]["inputs"] = []
+            registry_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "missing input declaration"):
+                PLAN.load_registry(root)
+
+            verify["verify-platforms"]["inputs"] = ["src/**"]
+            verify["verify-platforms"]["depends_on"] = ["verify"]
+            verify["verify"]["depends_on"] = ["verify-platforms"]
+            registry_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "dependency cycle"):
+                PLAN.load_registry(root)
+
+
+class IncrementalSelectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.registry = PLAN.load_registry(ROOT)
+
+    def prior_evidence(self):
+        fingerprints = {}
+        evidence = {}
+        for job, instance in PLAN._job_instances(self.registry).items():
+            spec = instance["spec"]
+            if (instance["tier"] != "verification"
+                    or spec["selection"] not in {"impact", "always"}):
+                continue
+            fingerprints[job] = f"fingerprint-{job}"
+            evidence[job] = {
+                "state": "success",
+                "trusted": True,
+                "compatible": True,
+                "input_fingerprint": fingerprints[job],
+            }
+        return evidence, fingerprints
+
+    def test_selects_direct_and_transitive_dependents_and_reuses_compatible_prerequisites(self):
+        evidence, fingerprints = self.prior_evidence()
+        build = "ubuntu-local-install.yml::build-install-candidate"
+        install = "ubuntu-local-install.yml::test-install-candidate"
+        gate = "ubuntu-local-install.yml::rehearse-local-install"
+        result = PLAN.plan_jobs(
+            self.registry,
+            ["scripts/build-opentui-bundle.sh"],
+            evidence=evidence,
+            fingerprints=fingerprints,
+        )
+        self.assertEqual(result["jobs"][build]["state"], "execute")
+        self.assertEqual(result["jobs"][install]["state"], "execute")
+        self.assertEqual(result["jobs"][gate]["state"], "execute")
+        self.assertEqual(
+            result["jobs"]["coverage.yml::coverage"]["state"], "reused"
+        )
+
+    def test_a_downstream_change_does_not_rebuild_a_valid_producer(self):
+        evidence, fingerprints = self.prior_evidence()
+        build = "ubuntu-local-install.yml::build-install-candidate"
+        install = "ubuntu-local-install.yml::test-install-candidate"
+        result = PLAN.plan_jobs(
+            self.registry,
+            ["scripts/smoke-linux-binary-bundle.sh"],
+            evidence=evidence,
+            fingerprints=fingerprints,
+        )
+        self.assertEqual(result["jobs"][build]["state"], "reused")
+        self.assertEqual(result["jobs"][install]["state"], "execute")
+
+    def test_matrix_lanes_have_independent_states_and_stable_check_names(self):
+        evidence, fingerprints = self.prior_evidence()
+        result = PLAN.plan_jobs(
+            self.registry,
+            ["src/tools/process/host/windows.rs"],
+            evidence=evidence,
+            fingerprints=fingerprints,
+            selected_lanes={
+                "verify.yml::verify-platforms": {
+                        "os=ubuntu-22.04,run_catalog=true",
+                        "os=windows-latest,run_catalog=false",
+                },
+            },
+        )
+        windows = "verify.yml::verify-platforms[os=windows-latest,run_catalog=false]"
+        linux = "verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"
+        macos = "verify.yml::verify-platforms[os=macos-15,run_catalog=false]"
+        self.assertEqual(result["jobs"][windows]["state"], "execute")
+        self.assertEqual(result["jobs"][linux]["state"], "execute")
+        self.assertEqual(result["jobs"][macos]["state"], "not-applicable")
+        self.assertEqual(result["jobs"][windows]["check_name"],
+                         "verify-platforms (windows-latest, false)")
+
+    def test_missing_failed_untrusted_or_changed_evidence_is_never_reused(self):
+        evidence, fingerprints = self.prior_evidence()
+        coverage = "coverage.yml::coverage"
+        evidence[coverage]["trusted"] = False
+        result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
+        self.assertEqual(result["jobs"][coverage]["state"], "execute")
+        evidence[coverage]["trusted"] = True
+        evidence[coverage]["state"] = "failure"
+        result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
+        self.assertEqual(result["jobs"][coverage]["state"], "execute")
+
+        evidence[coverage]["state"] = "success"
+        evidence[coverage]["input_fingerprint"] = "tampered"
+        result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
+        self.assertEqual(result["jobs"][coverage]["state"], "execute")
+
+        del evidence[coverage]
+        result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
+        self.assertEqual(result["jobs"][coverage]["state"], "execute")
+
+        evidence[coverage] = {
+            "state": "success", "trusted": True, "compatible": False,
+            "input_fingerprint": fingerprints[coverage],
+        }
+        result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
+        self.assertEqual(result["jobs"][coverage]["state"], "execute")
+
+    def test_dynamic_native_host_assertions_are_fresh_only_when_inputs_are_affected(self):
+        evidence, fingerprints = self.prior_evidence()
+        result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
+        self.assertEqual(
+            result["jobs"]["verify.yml::verify-scoped-network-native"]["state"],
+            "unaffected",
+        )
+        self.assertIn(
+            "dynamic native host evidence",
+            result["jobs"]["verify.yml::verify-windows-native-mxc"]["reason"],
+        )
+        changed = PLAN.plan_jobs(
+            self.registry, ["src/tools/process/host/windows.rs"],
+            evidence=evidence, fingerprints=fingerprints,
+        )
+        self.assertEqual(
+            changed["jobs"]["verify.yml::verify-windows-native-mxc"]["state"],
+            "execute",
+        )
+        self.assertEqual(
+            changed["jobs"]["verify.yml::verify-scoped-network-native"]["state"],
+            "execute",
+        )
+
+    def test_native_unaffected_action_is_reported_without_claiming_reuse(self):
+        action = (ROOT / ".github/actions/ci-evidence-check/action.yml").read_text()
+        self.assertIn("ACTION: ${{ steps.decide.outputs.action }}", action)
+        self.assertIn('echo "action=$ACTION" >> "$GITHUB_OUTPUT"', action)
+
+    def test_fixture_measures_execution_reduction_against_full_run_baseline(self):
+        evidence, fingerprints = self.prior_evidence()
+        changed = "docs/third-party-licenses.md"
+        result = PLAN.plan_jobs(
+            self.registry, [changed], evidence=evidence, fingerprints=fingerprints,
+        )
+        automatic = [
+            (full_id, instance)
+            for full_id, instance in PLAN._job_instances(self.registry).items()
+            if instance["tier"] == "verification"
+            and instance["spec"]["selection"] in {"impact", "always"}
+        ]
+        baseline = len(automatic)
+        counts = {
+            state: sum(result["jobs"][full_id]["state"] == state
+                       for full_id, _ in automatic)
+            for state in ("execute", "reused", "unaffected")
+        }
+        self.assertEqual(result["fallback"], False)
+        self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
+                         (14, 9, 3, 2))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 35.7, places=1)
+        self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
+        self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
+
+    def test_unknown_paths_expand_all_verification_and_preserve_manual_boundaries(self):
+        evidence, fingerprints = self.prior_evidence()
+        result = PLAN.plan_jobs(
+            self.registry,
+            ["unclassified/new-feature.data"],
+            evidence=evidence,
+            fingerprints=fingerprints,
+        )
+        self.assertTrue(result["fallback"])
+        self.assertIn("unclassified/new-feature.data", result["unknown_paths"])
+        self.assertEqual(result["jobs"]["codeql.yml::analyze"]["state"], "execute")
+        self.assertEqual(result["jobs"]["native-resource-qualification.yml::linux-resource"]["state"], "not-applicable")
+        self.assertEqual(result["jobs"]["verify-runner-recovery.yml::recover"]["state"], "not-applicable")
+
+    def test_explicit_product_documentation_scope_does_not_expand_product_jobs(self):
+        evidence, fingerprints = self.prior_evidence()
+        result = PLAN.plan_jobs(
+            self.registry, ["docs/local-cli-binary-smoke.md"],
+            evidence=evidence, fingerprints=fingerprints,
+        )
+        self.assertFalse(result["fallback"])
+        self.assertEqual(result["affected_jobs"], [])
+        self.assertEqual(result["jobs"]["verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"]["state"], "reused")
+
+        future_input = PLAN.plan_jobs(
+            self.registry, ["docs/new-verification-fixture.md"],
+            evidence=evidence, fingerprints=fingerprints,
+        )
+        self.assertTrue(future_input["fallback"])
+        self.assertIn("docs/new-verification-fixture.md", future_input["unknown_paths"])
+        self.assertEqual(future_input["jobs"]["codeql.yml::analyze"]["state"], "execute")
+
+    def test_input_fingerprint_binds_file_blobs_runner_matrix_and_dependencies(self):
+        common = dict(files={"src/lib.rs": "blob-a", "Cargo.lock": "blob-lock"},
+                      runner="ubuntu-24.04", toolchain="rust-1.94.1")
+        original = PLAN.input_digest("msrv.yml::msrv", **common)
+        self.assertEqual(original, PLAN.input_digest("msrv.yml::msrv", **common))
+        self.assertNotEqual(original, PLAN.input_digest(
+            "msrv.yml::msrv", **{**common, "files": {"Cargo.lock": "blob-lock"}},
+        ))
+        self.assertNotEqual(original, PLAN.input_digest(
+            "msrv.yml::msrv", **{**common, "runner": "ubuntu-26.04"},
+        ))
+        self.assertNotEqual(original, PLAN.input_digest(
+            "msrv.yml::msrv", **{**common, "matrix": {"os": "windows-latest"}},
+        ))
+        self.assertNotEqual(original, PLAN.input_digest(
+            "msrv.yml::msrv", **{**common, "dependencies": {"build": "new-output"}},
+        ))
+
+    def test_registered_fingerprints_track_deleted_inputs_and_transitive_build_dependencies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            source = root / "src/lib.rs"
+            source.write_text("first", encoding="utf-8")
+            (root / "tests/test.rs").write_text("test", encoding="utf-8")
+            workflow = root / ".github/workflows/build.yml"
+            workflow.write_text(
+                "name: build\njobs:\n  producer:\n    runs-on: ubuntu-latest\n"
+                "  consumer:\n    runs-on: ubuntu-latest\n",
+                encoding="utf-8",
+            )
+            registry = {
+                "shared_inputs": [".github/workflows/**"],
+                "workflows": {
+                    "build.yml": {
+                        "tier": "verification",
+                        "jobs": {
+                            "producer": {
+                                "inputs": ["src/**"], "depends_on": [], "inputs_from": [],
+                                "runner": "ubuntu-latest", "toolchain": "rust-stable",
+                            },
+                            "consumer": {
+                                "inputs": ["tests/**"], "depends_on": ["producer"],
+                                "inputs_from": ["producer"],
+                                "runner": "ubuntu-latest", "toolchain": "rust-stable",
+                            },
+                        },
+                    }
+                },
+            }
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "CI planner test"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "ci-planner@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "initial"], cwd=root, check=True)
+            original = PLAN.fingerprint_jobs(root, registry)
+
+            source.unlink()
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "delete source"], cwd=root, check=True)
+            deleted = PLAN.fingerprint_jobs(root, registry)
+
+            self.assertNotEqual(original["build.yml::producer"], deleted["build.yml::producer"])
+            self.assertNotEqual(original["build.yml::consumer"], deleted["build.yml::consumer"])
+
+    def test_exact_pr_and_push_diffs_include_deletions_and_both_rename_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "CI planner test"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "ci-planner@example.invalid"], cwd=root, check=True)
+            (root / "old.txt").write_text("same bytes", encoding="utf-8")
+            subprocess.run(["git", "add", "old.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=root, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            (root / "old.txt").rename(root / "new.txt")
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "rename"], cwd=root, check=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=root, text=True).strip()
+            merge = subprocess.check_output(
+                ["git", "commit-tree", tree, "-p", base, "-p", head],
+                cwd=root, input="pull request merge\n", text=True,
+            ).strip()
+            subprocess.run(["git", "checkout", "-q", "--detach", merge], cwd=root, check=True)
+            paths, fallback, _ = PLAN.changed_paths_for_event(
+                root, "pull_request",
+                {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}},
+            )
+            self.assertFalse(fallback)
+            self.assertEqual(paths, ["old.txt", "new.txt"])
+
+            push_paths, push_fallback, _ = PLAN.changed_paths_for_event(
+                root, "push", {"before": base, "after": merge},
+            )
+            self.assertFalse(push_fallback)
+            self.assertEqual(push_paths, ["old.txt", "new.txt"])
+
+            wrong_merge, conservative, _ = PLAN.changed_paths_for_event(
+                root, "pull_request",
+                {"pull_request": {"base": {"sha": head}, "head": {"sha": base}}},
+            )
+            self.assertEqual(wrong_merge, [])
+            self.assertTrue(conservative)
+
+
+if __name__ == "__main__":
+    unittest.main()

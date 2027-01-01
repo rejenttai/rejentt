@@ -10,6 +10,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ci_job_plan import load_registry, plan_jobs
+
 
 DOCS = {"README.md", "CONTRIBUTING.md", "DEVELOPMENT.md"}
 LINUX_PATHS = (
@@ -256,6 +259,7 @@ def full_plan(reason: str) -> dict:
         "components": ["unknown"],
         "platforms": ["ubuntu-22.04", "windows-latest"],
         "native_mxc": True,
+        "scoped_network_required": True,
         "run_tui": True,
         "run_release": True,
         "unverified_platforms": ["macos"],
@@ -377,6 +381,7 @@ def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) ->
     if paths is None:
         return full_plan("Git reported an unsupported or malformed change status")
     plan = classify_paths(paths)
+    plan["changed_paths"] = paths
     # Documentation and already comprehensive plans need no Cargo invocation.
     # The exact tested merge is used for metadata as well as Git evidence.
     if not plan["fallback"] and plan["scope"] != "docs" and (repo_root / "Cargo.toml").is_file():
@@ -400,6 +405,7 @@ def build_plan(
             "platforms": [],
             "matrix": [],
             "native_mxc": False,
+            "scoped_network_required": False,
             "run_tui": False,
             "run_release": False,
             "unverified_platforms": ["linux", "macos", "windows"],
@@ -409,8 +415,40 @@ def build_plan(
         }
     if event == "pull_request":
         plan = plan_pull_request(base or "", head or "", repo_root=repo_root)
+        changed_paths = plan.pop("changed_paths", [])
+        registry_path = Path(repo_root or Path.cwd()) / ".github/ci-workflows.json"
+        if registry_path.is_file():
+            try:
+                registry = load_registry(repo_root or Path.cwd())
+                job_plan = plan_jobs(
+                    registry,
+                    changed_paths,
+                    fallback=plan["fallback"],
+                )
+                lane_platforms = {
+                    state["matrix"]["os"]
+                    for job_id, state in job_plan["jobs"].items()
+                    if job_id.startswith("verify.yml::verify-platforms[")
+                    and job_id in job_plan["affected_jobs"]
+                }
+                affected = set(job_plan["affected_jobs"])
+                ordered = [platform for platform in
+                           ("ubuntu-22.04", "macos-15", "windows-latest")
+                           if platform in lane_platforms]
+                plan["platforms"] = ordered
+                plan["registered_affected_jobs"] = job_plan["affected_jobs"]
+                plan["native_mxc"] = (
+                    "verify.yml::verify-windows-native-mxc" in affected
+                )
+                plan["scoped_network_required"] = (
+                    "verify.yml::verify-scoped-network-native" in affected
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                plan = full_plan("shared workflow registry or job impact plan is unavailable")
     else:
         plan = full_plan("main push or manual verification")
+
+    plan.setdefault("scoped_network_required", False)
 
     is_manual_full = event == "workflow_dispatch" and full_platforms
     if not macos_paused or is_manual_full:
@@ -423,6 +461,7 @@ def build_plan(
         plan["run_tui"] = True
         plan["run_release"] = True
         plan["native_mxc"] = True
+        plan["scoped_network_required"] = True
     plan["matrix"] = [
         {"os": platform, "run_catalog": platform == "ubuntu-22.04"}
         for platform in plan["platforms"]
@@ -432,35 +471,8 @@ def build_plan(
 
 
 def workflow_contract(repo_root: Path) -> dict:
-    """Check the complete workflow inventory without changing any workflow trigger.
-
-    Future workflows must declare ownership and their verification or operational
-    responsibility. The inventory itself cannot grant privileges or run jobs.
-    """
-    manifest = json.loads((repo_root / ".github/ci-workflows.json").read_text(encoding="utf-8"))
-    if manifest.get("version") != 1 or not isinstance(manifest.get("workflows"), dict):
-        raise ValueError("invalid CI workflow contract")
-    entries = manifest["workflows"]
-    actual = {p.name for p in (repo_root / ".github/workflows").iterdir()
-              if p.suffix in {".yml", ".yaml"} and p.is_file()}
-    if actual != set(entries):
-        raise ValueError(f"unregistered/missing workflows: {sorted(actual ^ set(entries))}")
-    for name, entry in entries.items():
-        if not isinstance(entry, dict) or set(entry) != {"owner", "tier", "selection"}:
-            raise ValueError(f"invalid contract entry for {name}")
-        if not isinstance(entry["owner"], str) or not entry["owner"].strip():
-            raise ValueError(f"missing workflow owner: {name}")
-        if entry["tier"] == "verification":
-            allowed = {"platforms", "always", "existing-trigger"}
-        elif entry["tier"] in {"operational", "explicit"}:
-            allowed = {"existing-trigger"}
-        else:
-            raise ValueError(f"invalid workflow tier: {name}")
-        if entry["selection"] not in allowed:
-            raise ValueError(f"invalid workflow selection: {name}")
-    if entries.get("verify.yml", {}).get("selection") != "platforms":
-        raise ValueError("the existing Verify impact gate must remain registered")
-    return entries
+    """Validate complete workflow and job registration before selecting work."""
+    return load_registry(repo_root)["workflows"]
 
 
 def main(argv: list[str] | None = None) -> int:

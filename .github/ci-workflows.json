@@ -1,55 +1,540 @@
 {
-  "version": 1,
+  "version": 2,
+  "shared_inputs": [
+    ".github/ci-workflows.json",
+    ".github/workflows/**",
+    ".github/actions/**",
+    "scripts/ci_job_plan.py",
+    "scripts/ci_evidence.py",
+    "scripts/plan-draft-ci.py"
+  ],
   "workflows": {
     "verify.yml": {
       "tier": "verification",
       "selection": "platforms",
-      "owner": "runtime and packaging"
+      "owner": "runtime and packaging",
+      "jobs": {
+        "plan-platforms": {
+          "selection": "always",
+          "inputs": [
+            ".github/**",
+            "scripts/plan-draft-ci.py",
+            "scripts/ci_job_plan.py",
+            "Cargo.toml",
+            "Cargo.lock"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3+git+cargo-metadata",
+          "check_name": "plan-platforms"
+        },
+        "qualify-managed-connect": {
+          "selection": "manual",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            "scripts/**"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "ubuntu-24.04",
+          "toolchain": "rust-stable",
+          "check_name": "First-party CONNECT / native Linux"
+        },
+        "verify-platforms": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "docs/third-party-licenses.md"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
+          "toolchain": "rust-stable+python3.12",
+          "check_name": "verify-platforms ({matrix.os}, {matrix.run_catalog})",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04",
+              "run_catalog": true
+            },
+            {
+              "os": "windows-latest",
+              "run_catalog": false
+            },
+            {
+              "os": "macos-15",
+              "run_catalog": false
+            }
+          ]
+        },
+        "verify-scoped-network-native": {
+          "selection": "impact",
+          "inputs": [
+            "src/tools/process/**",
+            "src/tools/permission_policy/**",
+            "crates/rejentt-sandbox/**",
+            "tests/native_explicit_proxy_fixture.rs",
+            "scripts/verify-external-sandbox-outer-boundary.sh",
+            "Cargo.toml",
+            "Cargo.lock",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "ubuntu-26.04",
+          "toolchain": "rust-stable+native-cgroup",
+          "check_name": "verify-scoped-network-native",
+          "reusable": false
+        },
+        "verify-windows-native-mxc": {
+          "selection": "impact",
+          "inputs": [
+            "src/cli/**",
+            "src/main.rs",
+            "src/cli.rs",
+            "src/tools/process/**",
+            "src/tools/workspace_safety/**",
+            "src/bin/rejentt-sandbox-runner.rs",
+            "src/bin/rejentt-app-server/**",
+            "src/app_server/**",
+            "tests/app_server.rs",
+            "tests/app_server_history_fixture.rs",
+            "tests/app_server_snapshot_fixture.rs",
+            "tests/full_access_cli.rs",
+            "crates/rejentt-sandbox/**",
+            "tests/full_access_windows_cli.rs",
+            "scripts/**",
+            "scripts/check-windows-native-mxc-host-state.ps1",
+            "Cargo.toml",
+            "Cargo.lock",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "windows-11-arm",
+          "toolchain": "rust-stable+windows-native-mxc",
+          "check_name": "verify-windows-native-mxc",
+          "reusable": false
+        },
+        "verify": {
+          "selection": "always",
+          "inputs": [
+            ".github/workflows/verify.yml",
+            "scripts/plan-draft-ci.py",
+            "scripts/ci_job_plan.py"
+          ],
+          "depends_on": [
+            "plan-platforms",
+            "verify-platforms",
+            "verify-windows-native-mxc",
+            "verify-scoped-network-native",
+            "qualify-managed-connect"
+          ],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3+bash",
+          "check_name": "verify"
+        }
+      }
     },
     "msrv.yml": {
       "tier": "verification",
       "selection": "always",
-      "owner": "Rust compatibility"
+      "owner": "Rust compatibility",
+      "jobs": {
+        "msrv": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "rust-1.94.1",
+          "check_name": "msrv"
+        }
+      }
     },
     "coverage.yml": {
       "tier": "verification",
       "selection": "always",
-      "owner": "test coverage"
+      "owner": "test coverage",
+      "jobs": {
+        "coverage": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "rust-stable+cargo-llvm-cov-pinned",
+          "check_name": "coverage"
+        }
+      }
     },
     "codeql.yml": {
       "tier": "verification",
       "selection": "always",
-      "owner": "security analysis"
+      "owner": "security analysis",
+      "jobs": {
+        "analyze": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "build.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "vendor/**",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "codeql-rust-database+rust-stable",
+          "check_name": "Analyze (rust)",
+          "max_age_hours": 24
+        }
+      }
     },
     "audit.yml": {
       "tier": "verification",
       "selection": "existing-trigger",
-      "owner": "dependency and license audit"
+      "owner": "dependency and license audit",
+      "jobs": {
+        "audit": {
+          "selection": "impact",
+          "inputs": [
+            "Cargo.toml",
+            "Cargo.lock",
+            "deny.toml",
+            ".cargo/**",
+            "vendor/**",
+            "scripts/check-opentui-registry-advisories.py",
+            "scripts/opentui_no_video_notices.py",
+            "docs/third-party-licenses.md"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "rust-stable+python3.12+advisory-db",
+          "check_name": "audit",
+          "max_age_hours": 24
+        }
+      }
     },
     "ubuntu-local-install.yml": {
       "tier": "verification",
       "selection": "existing-trigger",
-      "owner": "installation"
+      "owner": "installation",
+      "jobs": {
+        "build-install-candidate": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "examples/opentui-shell/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "scripts/build-opentui-bundle.sh",
+            "scripts/bundle-rust-notices.py",
+            "scripts/prepare-bubblewrap-source.py",
+            "scripts/opentui_elf_link_evidence.py",
+            "scripts/opentui_msvc_link_evidence.py",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "docs/third-party-licenses.md"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-24.04",
+          "toolchain": "rust-stable+python3.12+libcap-dev",
+          "check_name": "build-install-candidate"
+        },
+        "test-install-candidate": {
+          "selection": "impact",
+          "inputs": [
+            "scripts/install-local-linux.sh",
+            "scripts/smoke-linux-binary-bundle.sh",
+            "scripts/verify-local-linux-bundle.py",
+            "scripts/opentui_notices.py",
+            "scripts/tests/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [
+            "build-install-candidate"
+          ],
+          "inputs_from": [
+            "build-install-candidate"
+          ],
+          "runner": "ubuntu-24.04",
+          "toolchain": "rust-stable+python3.12+libcap-dev",
+          "check_name": "test-install-candidate"
+        },
+        "rehearse-local-install": {
+          "selection": "always",
+          "inputs": [
+            ".github/workflows/ubuntu-local-install.yml",
+            "scripts/ci_job_plan.py",
+            "scripts/ci_evidence.py"
+          ],
+          "depends_on": [
+            "build-install-candidate",
+            "test-install-candidate"
+          ],
+          "inputs_from": [],
+          "runner": "ubuntu-24.04",
+          "toolchain": "python3+bash",
+          "check_name": "rehearse-local-install"
+        }
+      }
     },
     "opentui-no-video-qualification.yml": {
       "tier": "explicit",
       "selection": "existing-trigger",
-      "owner": "renderer qualification"
+      "owner": "renderer qualification",
+      "jobs": {
+        "native-candidate": {
+          "selection": "manual",
+          "inputs": [
+            "src/frontend/**",
+            "examples/opentui-shell/**",
+            "vendor/opentui-no-video-*/**",
+            "scripts/opentui_**",
+            "scripts/build-opentui-**",
+            "scripts/smoke-tui-**",
+            "Cargo.toml",
+            "Cargo.lock"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-latest,macos-15,windows-latest",
+          "toolchain": "rust-1.94.1+native-linker",
+          "check_name": "native-candidate ({matrix.os})",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-latest"
+            },
+            {
+              "os": "macos-15"
+            },
+            {
+              "os": "windows-latest"
+            }
+          ]
+        }
+      }
     },
     "ci-completion-signal.yml": {
       "tier": "operational",
       "selection": "existing-trigger",
-      "owner": "CI completion reporting"
+      "owner": "CI completion reporting",
+      "jobs": {
+        "signal": {
+          "selection": "existing-trigger",
+          "inputs": [
+            ".github/workflows/ci-completion-signal.yml",
+            ".github/ci-workflows.json",
+            "scripts/ci_job_plan.py"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3+github-actions-api",
+          "check_name": "signal"
+        }
+      }
     },
     "verify-runner-recovery.yml": {
       "tier": "operational",
       "selection": "existing-trigger",
-      "owner": "CI runner recovery"
+      "owner": "CI runner recovery",
+      "jobs": {
+        "recover": {
+          "selection": "existing-trigger",
+          "inputs": [
+            ".github/workflows/verify-runner-recovery.yml",
+            ".github/ci-workflows.json",
+            "scripts/ci_job_plan.py"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3+github-actions-api",
+          "check_name": "recover"
+        }
+      }
     },
     "native-resource-qualification.yml": {
       "tier": "explicit",
       "selection": "existing-trigger",
-      "owner": "native sandbox resource qualification"
+      "owner": "native sandbox resource qualification",
+      "jobs": {
+        "linux-resource": {
+          "selection": "manual",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "harness/**",
+            "scripts/qualify-native-linux-resources.sh",
+            "scripts/verify-native-test.sh",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [],
+          "inputs_from": [],
+          "runner": "ubuntu-24.04",
+          "toolchain": "rust-1.94.1+native-cgroup",
+          "check_name": "linux-resource"
+        }
+      }
     }
-  }
+  },
+  "non_verification_inputs": [
+    "README.md",
+    "CONTRIBUTING.md",
+    "DEVELOPMENT.md",
+    "docs/2026-12-03_DRIFT_REPORT.md",
+    "docs/CLI_REFERENCE.md",
+    "docs/agent-quality-fixture-inventory.md",
+    "docs/app-server-foundation.md",
+    "docs/cloudflare-workers-ai-catalog-research.md",
+    "docs/codex-parity-matrix.md",
+    "docs/context-model-evaluation.md",
+    "docs/context-module-map-evaluation.md",
+    "docs/context-retrieval-baseline.md",
+    "docs/extension-bridge-safety.md",
+    "docs/headless-frontend-boundary.md",
+    "docs/live-provider-streaming-smoke.md",
+    "docs/local-cli-binary-smoke.md",
+    "docs/model-routing-evaluation.md",
+    "docs/models-dev-catalog.md",
+    "docs/native-opentui-menu.md",
+    "docs/native-sandbox-migration.md",
+    "docs/offline-cargo-profile.md",
+    "docs/opentui-cutover.md",
+    "docs/process-execution-safety.md",
+    "docs/provider-architecture-contract.md",
+    "docs/provider-routing-migration.md",
+    "docs/provider-streaming-evaluation.md",
+    "docs/real-sandbox-fixtures.md",
+    "docs/realtime-workstream-qualification.md",
+    "docs/runtime-turn-control.md",
+    "docs/safe-impact-analysis.md",
+    "docs/tui-spike.md",
+    "docs/workspace-lifetime-admission.md",
+    "docs/workspace-promotion-research.md"
+  ]
 }

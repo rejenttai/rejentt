@@ -30,12 +30,32 @@ class PathPlanTests(unittest.TestCase):
             (root / ".github/workflows/new.yml").write_text("name: new\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "unregistered/missing workflows"):
                 PLANNER.workflow_contract(root)
-            entries["new.yml"] = {"owner": "new component", "tier": "operational", "selection": "platforms"}
-            (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
+            entries["new.yml"] = {
+                "owner": "new component",
+                "tier": "operational",
+                "selection": "platforms",
+                "jobs": {
+                    "new": {
+                        "selection": "existing-trigger",
+                        "inputs": ["**"],
+                        "depends_on": [],
+                        "inputs_from": [],
+                        "runner": "ubuntu-latest",
+                        "toolchain": "python3",
+                        "check_name": "new",
+                    }
+                },
+            }
+            new_workflow = root / ".github/workflows/new.yml"
+            new_workflow.write_text("name: new\njobs:\n  new:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+            manifest = json.loads((root / ".github/ci-workflows.json").read_text())
+            manifest["workflows"] = entries
+            (root / ".github/ci-workflows.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "invalid workflow selection"):
                 PLANNER.workflow_contract(root)
             entries["new.yml"]["selection"] = "existing-trigger"
-            (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
+            manifest["workflows"] = entries
+            (root / ".github/ci-workflows.json").write_text(json.dumps(manifest))
             self.assertIn("new.yml", PLANNER.workflow_contract(root))
 
     def test_native_resource_qualification_is_explicit_and_rejects_wrong_revision(self):
@@ -677,7 +697,9 @@ class InstallJobContractTests(unittest.TestCase):
                 result = subprocess.run(
                     ["bash", "-c", commands], capture_output=True,
                     env={**os.environ, "BUILD_RESULT": build_result,
-                         "INSTALL_RESULT": install_result},
+                         "INSTALL_RESULT": install_result,
+                         "BUILD_STATE": "reused", "INSTALL_STATE": "executed",
+                         "GITHUB_STEP_SUMMARY": "/dev/null"},
                 )
                 self.assertEqual(result.returncode == 0,
                                  build_result == install_result == "success")

@@ -47,6 +47,7 @@ class AggregateGateTests(unittest.TestCase):
         native_windows="success",
         native_required="true",
         scoped_network_native=None,
+        scoped_network_required=None,
         run_tui=None,
         run_release=None,
         release_qualification="false",
@@ -98,6 +99,12 @@ class AggregateGateTests(unittest.TestCase):
                 if isinstance(selected, list) and "ubuntu-22.04" in selected
                 else "skipped"
             )
+        if scoped_network_required is None:
+            scoped_network_required = (
+                "true"
+                if isinstance(selected, list) and "ubuntu-22.04" in selected
+                else "false"
+            )
         with tempfile.TemporaryDirectory() as temporary:
             summary = Path(temporary) / "summary"
             env = {
@@ -113,6 +120,7 @@ class AggregateGateTests(unittest.TestCase):
                 "NATIVE_MXC_REQUIRED": native_required,
                 "NATIVE_WINDOWS_RESULT": native_windows,
                 "SCOPED_NETWORK_NATIVE_RESULT": scoped_network_native,
+                "SCOPED_NETWORK_REQUIRED": scoped_network_required,
                 "RUN_TUI": run_tui,
                 "RUN_RELEASE": run_release,
                 "RELEASE_QUALIFICATION": release_qualification,
@@ -362,10 +370,25 @@ class AggregateGateTests(unittest.TestCase):
             0,
         )
 
+    def test_scoped_network_native_job_uses_registry_impact_even_when_linux_is_selected(self):
+        self.assertEqual(self.gate(scoped_network_required="false", scoped_network_native="skipped")[0], 0)
+        self.assertNotEqual(self.gate(scoped_network_required="true", scoped_network_native="skipped")[0], 0)
+
+    def test_scoped_network_job_condition_uses_planner_registration_output(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("scoped_network_required: ${{ steps.plan.outputs.scoped_network_required }}", source)
+        native_job = source.split("  verify-scoped-network-native:\n", 1)[1].split(
+            "\n  verify-windows-native-mxc:\n", 1
+        )[0]
+        self.assertIn("needs.plan-platforms.outputs.scoped_network_required == 'true'", native_job)
+        self.assertNotIn("outputs.action != 'reused'", native_job)
+
     def test_required_verify_name_and_manual_release_name_remain_stable(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(source.splitlines()[0], "name: Verify")
-        self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
+        self.assertIn(
+            "types: [opened, synchronize, reopened, ready_for_review, edited]", source,
+        )
         self.assertIn(
             "name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual'",
             source,
@@ -484,7 +507,9 @@ class AggregateGateTests(unittest.TestCase):
         ):
             with self.subTest(filename=filename):
                 source = (workflows / filename).read_text(encoding="utf-8")
-                self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
+                self.assertIn(
+                    "types: [opened, synchronize, reopened, ready_for_review, edited]", source,
+                )
                 self.assertIn(f"'{draft_name}' || '{required}'", source)
                 self.assertIn(
                     "if: github.event_name != 'pull_request' || !github.event.pull_request.draft",
@@ -523,6 +548,7 @@ class WorkflowPlannerTests(unittest.TestCase):
         if not (repository / ".github/ci-workflows.json").exists():
             shutil.copytree(ROOT / ".github/workflows", repository / ".github/workflows", dirs_exist_ok=True)
             shutil.copy(ROOT / ".github/ci-workflows.json", repository / ".github/ci-workflows.json")
+        shutil.copy(ROOT / "scripts/ci_job_plan.py", repository / "scripts/ci_job_plan.py")
         output = repository / "github-output"
         summary = repository / "github-summary"
         environment = {
@@ -530,7 +556,7 @@ class WorkflowPlannerTests(unittest.TestCase):
             "GITHUB_EVENT_NAME": event,
             "GITHUB_OUTPUT": str(output),
             "GITHUB_STEP_SUMMARY": str(summary),
-            "MACOS_CI_PAUSED": "true",
+            "MACOS_CI_PAUSED": "false",
             "FULL_PLATFORMS": full,
             "MEASURE_PERFORMANCE": "false",
             "DRAFT_PR": draft,
@@ -621,10 +647,10 @@ class WorkflowPlannerTests(unittest.TestCase):
                     self.assertEqual(matrix["include"], expected_matrix)
                     expected = {
                         "docs": (False, False, False, []),
-                        "cli": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
-                        "provider": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
-                        "app-server": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
-                        "workflow": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
+                        "cli": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+                        "provider": (True, False, False, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+                        "app-server": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+                        "workflow": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
                     }[name]
                     self.assertEqual(
                         (
@@ -645,7 +671,7 @@ class WorkflowPlannerTests(unittest.TestCase):
                 ("draft", "pull_request", "true", "false", "draft-fast", []),
                 (
                     "main", "push", "false", "false", "full",
-                    ["ubuntu-22.04", "windows-latest"],
+                    ["ubuntu-22.04", "macos-15", "windows-latest"],
                 ),
                 (
                     "manual", "workflow_dispatch", "false", "true", "full",
@@ -657,6 +683,7 @@ class WorkflowPlannerTests(unittest.TestCase):
                     repository.mkdir()
                     (repository / "scripts").mkdir()
                     shutil.copy(PLANNER_PATH, repository / "scripts/plan-draft-ci.py")
+                    shutil.copy(ROOT / "scripts/ci_job_plan.py", repository / "scripts/ci_job_plan.py")
                     values, summary = self.run_planner_step(
                         repository, event=event, draft=draft, full=full
                     )
@@ -682,7 +709,7 @@ class WorkflowPlannerTests(unittest.TestCase):
                         ),
                         (plan["native_mxc"], plan["run_tui"], plan["run_release"]),
                     )
-                    if name == "manual":
+                    if name in {"manual", "main"}:
                         self.assertNotIn("NOT_RUN", summary)
                     else:
                         self.assertIn("NOT_RUN", summary)
@@ -774,7 +801,9 @@ class RunnerRecoveryTests(unittest.TestCase):
                 ("plan-platforms", "success"),
                 ("First-party CONNECT / native Linux", "skipped"),
                 ("verify-platforms (ubuntu-22.04, true)", "success"),
+                ("verify-platforms (macos-15, false)", "success"),
                 ("verify-platforms (windows-latest, false)", "success"),
+                ("verify-scoped-network-native", "success"),
                 ("verify", "failure"),
                 ("verify-windows-native-mxc", "failure"),
             ))
@@ -838,7 +867,7 @@ gh() {
     def test_main_timeout_recovers_only_mxc_once(self):
         result, posts = self.recover()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
         jobs = self.jobs_data()
         # The authenticated attempt endpoint binds attempt 1 even when the
         # optional per-job run_attempt field is absent.
@@ -846,15 +875,14 @@ gh() {
             del job["run_attempt"]
         result, posts = self.recover(jobs=jobs)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
         jobs = self.jobs_data()
-        jobs["jobs"].append({
-            **jobs["jobs"][2], "name": "verify-platforms (macos-15, false)", "id": 107,
-        })
-        jobs["total_count"] += 1
+        jobs["jobs"] = [job for job in jobs["jobs"]
+                        if job["name"] != "verify-platforms (macos-15, false)"]
+        jobs["total_count"] = len(jobs["jobs"])
         result, posts = self.recover(jobs=jobs)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, [])
 
     def test_wfp_recovery_rejects_untrusted_stale_or_other_attempts(self):
         for changes in (
@@ -935,23 +963,18 @@ gh() {
     def test_post_failure_is_not_retried(self):
         result, posts = self.recover(POST_STATUS="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
 
     def test_existing_unstarted_mac_recovery_is_unchanged(self):
         jobs = self.jobs_data()
-        jobs["jobs"] = [job for job in jobs["jobs"] if job["name"] not in (
-            "First-party CONNECT / native Linux", "verify-windows-native-mxc",
-        )]
-        jobs["jobs"].append({
-            **jobs["jobs"][2], "name": "verify-platforms (macos-15, false)",
-            "id": 107, "conclusion": "cancelled", "steps": [],
-        })
-        jobs["total_count"] = len(jobs["jobs"])
+        jobs["jobs"][-1]["conclusion"] = "success"
+        mac = next(job for job in jobs["jobs"] if job["name"] == "verify-platforms (macos-15, false)")
+        mac.update(conclusion="cancelled", steps=[])
         for event in ("push", "pull_request"):
             result, posts = self.recover(jobs=jobs, run=self.run_data(event=event))
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/107/rerun"])
-        jobs["jobs"][-1]["steps"] = [{"name": "Started"}]
+            self.assertEqual(posts, [f"FAKE_POST repos/owner/product/actions/jobs/{mac['id']}/rerun"])
+        mac["steps"] = [{"name": "Started"}]
         result, posts = self.recover(jobs=jobs)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(posts, [])

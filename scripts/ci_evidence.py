@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""Create and authenticate reusable GitHub Actions verification evidence."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+
+SCHEMA = 2
+
+
+def _canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+
+def matrix_fingerprint(matrix: dict) -> str:
+    return hashlib.sha256(_canonical(matrix or {})).hexdigest()[:16]
+
+
+def effective_fingerprint(registered_inputs: str, input_artifacts: dict | None = None) -> str:
+    input_artifacts = input_artifacts or {}
+    if not input_artifacts:
+        return registered_inputs
+    return hashlib.sha256(_canonical({
+        "registered_inputs": registered_inputs,
+        "dependency_artifacts": input_artifacts,
+    })).hexdigest()
+
+
+def artifact_name(kind: str, workflow: str, job: str, fingerprint: str,
+                  matrix: dict, attempt: int) -> str:
+    if kind not in {"attempt", "success"}:
+        raise ValueError("unsupported evidence artifact kind")
+    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise ValueError("invalid input fingerprint")
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("invalid workflow attempt")
+    return (
+        f"ci-{kind}-v2-{_slug(workflow)}-{_slug(job)}-"
+        f"{matrix_fingerprint(matrix)}-{fingerprint}-{attempt}"
+    )
+
+
+def runner_facts(*, runner: str, toolchain: str, matrix: dict,
+                 environment: dict | None = None) -> dict:
+    """Capture stable hosted-runner and installed compiler identity."""
+    environment = environment or os.environ
+    facts = {
+        "runner": runner,
+        "toolchain": toolchain,
+        "matrix": matrix or {},
+        "runner_os": environment.get("RUNNER_OS"),
+        "runner_arch": environment.get("RUNNER_ARCH"),
+        "image_os": environment.get("ImageOS"),
+        "image_version": environment.get("ImageVersion"),
+        "github_actions": environment.get("GITHUB_ACTIONS"),
+        "runner_environment": environment.get("RUNNER_ENVIRONMENT"),
+    }
+    rustc = shutil.which("rustc")
+    cargo = shutil.which("cargo")
+    if rustc:
+        facts["rustc"] = subprocess.run(
+            [rustc, "--version", "--verbose"], capture_output=True,
+            text=True, check=True, timeout=15,
+        ).stdout.strip()
+    if cargo:
+        facts["cargo"] = subprocess.run(
+            [cargo, "--version"], capture_output=True, text=True,
+            check=True, timeout=15,
+        ).stdout.strip()
+    dpkg_query = shutil.which("dpkg-query")
+    if dpkg_query:
+        package_result = subprocess.run(
+            [dpkg_query, "-W", "-f=${binary:Package}=${Version}\\n", "bubblewrap", "libcap-dev"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if package_result.returncode == 0:
+            facts["system_packages"] = package_result.stdout.strip().splitlines()
+    return facts
+
+
+def environment_fingerprint(facts: dict) -> str | None:
+    required = ("runner", "toolchain", "runner_os", "runner_arch", "image_os",
+                "image_version", "github_actions", "runner_environment")
+    if any(not isinstance(facts.get(key), str) or not facts[key] for key in required):
+        return None
+    if facts["github_actions"] != "true" or facts["runner_environment"] != "github-hosted":
+        return None
+    return hashlib.sha256(_canonical(facts)).hexdigest()
+
+
+def evidence_manifest(*, kind: str, job: str, workflow: str, check_name: str,
+                      input_fingerprint: str, facts: dict, run_id: int,
+                      run_attempt: int, source_sha: str, tested_sha: str | None = None,
+                      event: str,
+                      repository_id: int, output_artifacts: dict | None = None,
+                      input_artifacts: dict | None = None) -> dict:
+    if kind not in {"attempt", "success"}:
+        raise ValueError("unsupported evidence manifest kind")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+        raise ValueError("invalid tested source revision")
+    tested_sha = tested_sha or source_sha
+    if not re.fullmatch(r"[0-9a-f]{40}", tested_sha):
+        raise ValueError("invalid checked-out test revision")
+    if type(run_id) is not int or run_id < 1 or type(run_attempt) is not int or run_attempt < 1:
+        raise ValueError("invalid workflow run provenance")
+    environment = environment_fingerprint(facts)
+    if kind == "success" and environment is None:
+        raise ValueError("runner identity unavailable; evidence cannot be reusable")
+    return {
+        "schema": SCHEMA,
+        "kind": kind,
+        "job": job,
+        "workflow": workflow,
+        "check_name": check_name,
+        "input_fingerprint": input_fingerprint,
+        "environment_fingerprint": environment,
+        "facts": facts,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "source_sha": source_sha,
+        "tested_sha": tested_sha,
+        "event": event,
+        "repository_id": repository_id,
+        "output_artifacts": output_artifacts or {},
+        "input_artifacts": input_artifacts or {},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def verify_manifest(manifest: dict, *, expected_job: str, expected_workflow: str,
+                    expected_check_name: str, input_fingerprint: str,
+                    facts: dict, run_id: int, run_attempt: int,
+                    repository_id: int, input_artifacts: dict | None = None,
+                    source_sha: str | None = None,
+                    kind: str = "success") -> tuple[bool, str]:
+    """Validate downloaded receipt against this job's exact current inputs."""
+    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
+        return False, "unsupported or malformed evidence receipt"
+    expected_fields = {
+        "schema", "kind", "job", "workflow", "check_name", "input_fingerprint",
+        "environment_fingerprint", "facts", "run_id", "run_attempt", "source_sha",
+        "tested_sha",
+        "event", "repository_id", "output_artifacts", "input_artifacts", "created_at",
+    }
+    if set(manifest) != expected_fields:
+        return False, "evidence receipt fields are incomplete or unknown"
+    if manifest.get("kind") != kind:
+        return False, "evidence receipt kind mismatch"
+    expected = {
+        "job": expected_job,
+        "workflow": expected_workflow,
+        "check_name": expected_check_name,
+        "input_fingerprint": input_fingerprint,
+        "environment_fingerprint": environment_fingerprint(facts),
+        "facts": facts,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "repository_id": repository_id,
+        "input_artifacts": input_artifacts or {},
+    }
+    for key, value in expected.items():
+        if manifest.get(key) != value:
+            return False, f"evidence receipt {key} mismatch"
+    if source_sha is not None and manifest.get("source_sha") != source_sha:
+        return False, "evidence receipt tested revision does not match the authenticated workflow run"
+    output_artifacts = manifest.get("output_artifacts")
+    if not isinstance(output_artifacts, dict):
+        return False, "evidence output artifact identities are malformed"
+    for key, value in output_artifacts.items():
+        if (not isinstance(key, str) or not key or not isinstance(value, dict)
+                or type(value.get("artifact_id")) is not int or value["artifact_id"] < 1
+                or any(not isinstance(field, str) or field == "artifact_id"
+                       or not isinstance(item, (str, int))
+                       for field, item in value.items())):
+            return False, "evidence output artifact identities are malformed"
+    if not isinstance(manifest.get("source_sha"), str) or not re.fullmatch(
+        r"[0-9a-f]{40}", manifest["source_sha"]
+    ):
+        return False, "evidence source revision is unavailable"
+    if not isinstance(manifest.get("tested_sha"), str) or not re.fullmatch(
+        r"[0-9a-f]{40}", manifest["tested_sha"]
+    ):
+        return False, "evidence tested revision is unavailable"
+    if manifest.get("event") not in {"pull_request", "push", "workflow_dispatch"}:
+        return False, "evidence event is unsupported"
+    if _parse_utc(manifest.get("created_at")) is None:
+        return False, "evidence creation time is unavailable"
+    return True, "compatible evidence receipt"
+
+
+def output_artifacts_available(output_artifacts: dict, artifact_inventory: list[dict], *,
+                               run_id: int, repository_id: int) -> tuple[bool, str]:
+    """Require every reusable build artifact to remain in its trusted source run."""
+    by_id = {
+        artifact.get("id"): artifact
+        for artifact in artifact_inventory
+        if isinstance(artifact, dict)
+    }
+    for output in output_artifacts.values():
+        artifact = by_id.get(output["artifact_id"])
+        pointer = artifact.get("workflow_run") if isinstance(artifact, dict) else None
+        if (not isinstance(artifact, dict) or artifact.get("expired") is not False
+                or not isinstance(pointer, dict) or pointer.get("id") != run_id
+                or pointer.get("repository_id") != repository_id
+                or pointer.get("head_repository_id") != repository_id):
+            return False, "output artifact is expired, missing, or untrusted"
+    return True, "all output artifacts remain available"
+
+
+def _parse_utc(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+class GitHubActionsApi:
+    """Read-only GitHub Actions API adapter for authenticated evidence lookup."""
+
+    def __init__(self, repository: str, token: str):
+        self.repository = repository
+        self.token = token
+        self._artifact_cache: list[dict] | None = None
+
+    def get(self, resource: str) -> dict:
+        url = f"https://api.github.com/repos/{self.repository}/{resource.lstrip('/')}"
+        request = Request(url, headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self.token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        })
+        try:
+            with urlopen(request, timeout=20) as response:
+                return json.loads(response.read())
+        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeError("GitHub Actions evidence API unavailable") from exc
+
+    def artifacts(self) -> list[dict]:
+        if self._artifact_cache is not None:
+            return self._artifact_cache
+        result = []
+        for page in range(1, 11):
+            data = self.get("actions/artifacts?" + urlencode({"per_page": 100, "page": page}))
+            batch = data.get("artifacts")
+            if not isinstance(batch, list):
+                raise RuntimeError("GitHub Actions artifact response is incomplete")
+            result.extend(batch)
+            if len(batch) < 100:
+                self._artifact_cache = result
+                return result
+        raise RuntimeError("GitHub Actions evidence inventory exceeded the safe lookup limit")
+
+
+def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
+                    check_name: str, input_fingerprint: str, matrix: dict,
+                    event: str, max_age_hours: int | None = None,
+                    now: datetime | None = None) -> dict | None:
+    """Find newest same-repository successful job receipt for the exact inputs."""
+    if type(repository_id) is not int or repository_id < 1:
+        raise ValueError("invalid evidence repository identity")
+    if event not in {"pull_request", "push"}:
+        return None
+    now = now or datetime.now(timezone.utc)
+    maximum_age = timedelta(hours=max_age_hours) if max_age_hours else timedelta(days=30)
+    candidates = []
+    artifacts = api.artifacts()
+    artifacts_by_name = {
+        artifact.get("name"): artifact for artifact in artifacts
+        if isinstance(artifact, dict) and isinstance(artifact.get("name"), str)
+    }
+    for artifact in artifacts:
+        name = artifact.get("name")
+        prefix = artifact_name("attempt", workflow, job, input_fingerprint, matrix, 1).rsplit("-", 1)[0]
+        if not isinstance(name, str) or not name.startswith(prefix + "-"):
+            continue
+        attempt_text = name[len(prefix) + 1:]
+        if not attempt_text.isdecimal() or artifact.get("expired") is not False:
+            continue
+        attempt = int(attempt_text)
+        created = _parse_utc(artifact.get("created_at"))
+        run_pointer = artifact.get("workflow_run")
+        if (created is None or now - created > maximum_age or not isinstance(run_pointer, dict)
+                or type(artifact.get("id")) is not int):
+            continue
+        if (run_pointer.get("repository_id") != repository_id
+                or run_pointer.get("head_repository_id") != repository_id
+                or type(run_pointer.get("id")) is not int):
+            continue
+        candidates.append((created, artifact, attempt, run_pointer["id"]))
+
+    for created, artifact, attempt, run_id in sorted(candidates, reverse=True, key=lambda row: row[0]):
+        success_name = artifact_name("success", workflow, job, input_fingerprint, matrix, attempt)
+        success_artifact = artifacts_by_name.get(success_name)
+        if (not isinstance(success_artifact, dict) or success_artifact.get("expired") is not False
+                or not isinstance(success_artifact.get("workflow_run"), dict)
+                or success_artifact["workflow_run"].get("id") != run_id
+                or success_artifact.get("id") is None):
+            return None
+        try:
+            run = api.get(f"actions/runs/{run_id}/attempts/{attempt}")
+            jobs = api.get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100").get("jobs")
+        except (RuntimeError, AttributeError, TypeError):
+            return None
+        if not isinstance(jobs, list):
+            return None
+        head_repository = run.get("head_repository")
+        if (run.get("status") != "completed" or run.get("event") != event
+                or not (
+                    run.get("path") == workflow
+                    or (isinstance(run.get("path"), str)
+                        and run["path"].startswith(workflow + "@"))
+                )
+                or run.get("run_attempt") != attempt
+                or not isinstance(head_repository, dict)
+                or head_repository.get("id") != repository_id
+                or not isinstance(run.get("head_sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", run["head_sha"])):
+            # A matching newer failed attempt invalidates older success.
+            return None
+        matching = [candidate for candidate in jobs if candidate.get("name") == check_name]
+        if (len(matching) != 1 or matching[0].get("status") != "completed"
+                or matching[0].get("conclusion") != "success"):
+            return None
+        return {
+            "state": "success",
+            "trusted": True,
+            "compatible": True,
+            "input_fingerprint": input_fingerprint,
+            "artifact_id": artifact["id"],
+            "success_artifact_id": success_artifact["id"],
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "source_sha": run.get("head_sha"),
+            "created_at": created.isoformat(),
+            "check_name": check_name,
+        }
+    return None
+
+
+def _matrix_suffix(matrix: dict) -> str:
+    if not matrix:
+        return ""
+    values = [
+        f"{key}={str(matrix[key]).lower() if type(matrix[key]) is bool else matrix[key]}"
+        for key in sorted(matrix)
+    ]
+    return "[" + ",".join(values) + "]"
+
+
+def _check_name(template: str, matrix: dict) -> str:
+    result = template
+    for key, value in matrix.items():
+        rendered = str(value).lower() if type(value) is bool else str(value)
+        result = result.replace("{matrix." + key + "}", rendered)
+    if "{matrix." in result:
+        raise ValueError("unresolved matrix check identity")
+    return result
+
+
+def decide(root: Path, *, workflow: str, job: str, matrix: dict,
+           event: str, event_payload: dict, repository: str,
+           repository_id: int, token: str | None,
+           input_artifacts: dict | None = None) -> dict:
+    """Use the one registered graph and authenticated API evidence for this job."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ci_job_plan import (
+        _job_instances, changed_paths_for_event, fingerprint_jobs, load_registry,
+        plan_jobs,
+    )
+
+    registry = load_registry(root)
+    full_id = f"{workflow}::{job}{_matrix_suffix(matrix)}"
+    instances = _job_instances(registry)
+    if full_id not in instances:
+        raise ValueError(f"job is not registered: {full_id}")
+    paths, fallback, diff_reason = changed_paths_for_event(root, event, event_payload)
+    fingerprints = fingerprint_jobs(root, registry)
+    input_artifacts = input_artifacts or {}
+    current_fingerprint = effective_fingerprint(fingerprints[full_id], input_artifacts)
+
+    candidates: dict[str, dict] = {}
+    api_error = None
+    spec = instances[full_id]["spec"]
+    if token and event in {"pull_request", "push"}:
+        api = GitHubActionsApi(repository, token)
+        needed = {full_id}
+        pending = [full_id]
+        while pending:
+            for dependency in instances[pending.pop()]["input_dependencies"]:
+                if dependency not in needed:
+                    needed.add(dependency)
+                    pending.append(dependency)
+        for candidate_id in sorted(needed):
+            candidate_job = instances[candidate_id]
+            candidate_spec = candidate_job["spec"]
+            if (candidate_spec["selection"] not in {"impact", "always"}
+                    or candidate_spec.get("reusable", True) is False):
+                continue
+            candidate_fingerprint = (
+                current_fingerprint if candidate_id == full_id else fingerprints[candidate_id]
+            )
+            candidate_matrix = candidate_job["matrix"] or {}
+            try:
+                evidence = lookup_evidence(
+                    api,
+                    repository_id=repository_id,
+                    workflow=candidate_job["workflow"],
+                    job=candidate_job["id"],
+                    check_name=_check_name(candidate_spec["check_name"], candidate_matrix),
+                    input_fingerprint=candidate_fingerprint,
+                    matrix=candidate_matrix,
+                    event=event,
+                    max_age_hours=candidate_spec.get("max_age_hours"),
+                )
+            except RuntimeError as exc:
+                api_error = str(exc)
+                break
+            if evidence:
+                candidates[candidate_id] = evidence
+
+    current_workflow = workflow
+    lane_selection = {}
+    for candidate_id in {full_id, *instances[full_id]["input_dependencies"]}:
+        candidate = instances[candidate_id]
+        if candidate["matrix"] is not None:
+            lane = ",".join(
+                f"{key}={candidate['matrix'][key]}" for key in sorted(candidate["matrix"])
+            )
+            lane_selection.setdefault(candidate["base_id"], set()).add(lane)
+    plan_fingerprints = dict(fingerprints)
+    plan_fingerprints[full_id] = current_fingerprint
+    plan = plan_jobs(
+        registry,
+        paths,
+        evidence=candidates,
+        fingerprints=plan_fingerprints,
+        selected_workflows={current_workflow},
+        selected_lanes=lane_selection,
+        fallback=fallback,
+    )
+    current = plan["jobs"][full_id]
+    if spec["selection"] in {"manual", "existing-trigger"}:
+        action = "execute"
+        reason = "explicit workflow trigger authorized this job"
+    elif current["state"] == "reused":
+        action = "reuse-candidate"
+        reason = "authenticated exact-input run and job evidence found"
+    elif current["state"] == "unaffected":
+        action = "unaffected"
+        reason = current["reason"]
+    else:
+        action = "execute"
+        reason = current["reason"]
+    found = candidates.get(full_id) if action == "reuse-candidate" else None
+    return {
+        "action": action,
+        "reason": reason,
+        "job": full_id,
+        "workflow": workflow,
+        "check_name": current["check_name"],
+        "matrix": matrix,
+        "input_fingerprint": current_fingerprint,
+        "changed_paths": paths,
+        "fallback": plan["fallback"],
+        "diff_reason": diff_reason,
+        "evidence_api": "available" if token and event in {"pull_request", "push"} and not api_error else "unavailable",
+        "evidence_api_reason": api_error or (None if token else "read-only Actions token unavailable"),
+        "evidence_artifact_id": found["success_artifact_id"] if found else None,
+        "origin_run_id": found["run_id"] if found else None,
+        "origin_run_attempt": found["run_attempt"] if found else None,
+        "origin_source_sha": found["source_sha"] if found else None,
+    }
+
+
+def _load_json(path: str) -> dict:
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def _write_json(path: str, value: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        json.dump(value, output, sort_keys=True, separators=(",", ":"))
+        output.write("\n")
+    os.replace(temporary, target)
+
+
+def _registered_job(root: Path, workflow: str, job: str, matrix: dict):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ci_job_plan import _job_instances, fingerprint_jobs, load_registry
+
+    registry = load_registry(root)
+    full_id = f"{workflow}::{job}{_matrix_suffix(matrix)}"
+    instances = _job_instances(registry)
+    if full_id not in instances:
+        raise ValueError(f"job is not registered: {full_id}")
+    return registry, full_id, instances[full_id], fingerprint_jobs(root, registry)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    decide_parser = commands.add_parser("decide")
+    decide_parser.add_argument("--root", default=".")
+    decide_parser.add_argument("--workflow", required=True)
+    decide_parser.add_argument("--job", required=True)
+    decide_parser.add_argument("--matrix-json", default="{}")
+    decide_parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", ""))
+    decide_parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH", ""))
+    decide_parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    decide_parser.add_argument("--repository-id", type=int, default=int(os.environ.get("GITHUB_REPOSITORY_ID", "0") or "0"))
+    decide_parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
+    decide_parser.add_argument("--input-artifacts-json", default="{}")
+
+    record_parser = commands.add_parser("record")
+    record_parser.add_argument("--root", default=".")
+    record_parser.add_argument("--kind", choices=("attempt", "success"), required=True)
+    record_parser.add_argument("--workflow", required=True)
+    record_parser.add_argument("--job", required=True)
+    record_parser.add_argument("--matrix-json", default="{}")
+    record_parser.add_argument("--input-fingerprint", required=True)
+    record_parser.add_argument("--output-artifacts-json", default="{}")
+    record_parser.add_argument("--input-artifacts-json", default="{}")
+    record_parser.add_argument("--output", required=True)
+
+    verify_parser = commands.add_parser("verify")
+    verify_parser.add_argument("--root", default=".")
+    verify_parser.add_argument("--workflow", required=True)
+    verify_parser.add_argument("--job", required=True)
+    verify_parser.add_argument("--matrix-json", default="{}")
+    verify_parser.add_argument("--input-fingerprint", required=True)
+    verify_parser.add_argument("--manifest", required=True)
+    verify_parser.add_argument("--origin-run-id", type=int, required=True)
+    verify_parser.add_argument("--origin-run-attempt", type=int, required=True)
+    verify_parser.add_argument("--origin-source-sha", required=True)
+    verify_parser.add_argument("--repository-id", type=int, default=int(os.environ.get("GITHUB_REPOSITORY_ID", "0") or "0"))
+    verify_parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    verify_parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
+    verify_parser.add_argument("--input-artifacts-json", default="{}")
+
+    args = parser.parse_args(argv)
+    try:
+        root = Path(args.root)
+        matrix = json.loads(args.matrix_json)
+        if not isinstance(matrix, dict):
+            raise ValueError("matrix input must be a JSON object")
+        registry, full_id, instance, fingerprints = _registered_job(
+            root, args.workflow, args.job, matrix,
+        )
+        if args.command == "decide":
+            payload = _load_json(args.event_path)
+            decision = decide(
+                root,
+                workflow=args.workflow,
+                job=args.job,
+                matrix=matrix,
+                event=args.event,
+                event_payload=payload,
+                repository=args.repository,
+                repository_id=args.repository_id,
+                token=args.token or None,
+                input_artifacts=json.loads(args.input_artifacts_json),
+            )
+            print(json.dumps(decision, sort_keys=True, separators=(",", ":")))
+            return 0
+
+        spec = instance["spec"]
+        check_name = _check_name(spec["check_name"], matrix)
+        fingerprint = fingerprints[full_id]
+        facts = runner_facts(runner=spec["runner"], toolchain=spec["toolchain"], matrix=matrix)
+        if args.command == "record":
+            input_artifacts = json.loads(args.input_artifacts_json)
+            if not isinstance(input_artifacts, dict):
+                raise ValueError("input artifact identities must be a JSON object")
+            effective = effective_fingerprint(fingerprint, input_artifacts)
+            if effective != args.input_fingerprint:
+                raise ValueError("job inputs changed after planning")
+            output_artifacts = json.loads(args.output_artifacts_json)
+            if not isinstance(output_artifacts, dict):
+                raise ValueError("output artifact identity must be a JSON object")
+            tested_sha = subprocess.check_output(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=root,
+                stderr=subprocess.DEVNULL, text=True,
+            ).strip()
+            event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+            source_sha = tested_sha
+            if event_name == "pull_request":
+                payload = _load_json(os.environ.get("GITHUB_EVENT_PATH", ""))
+                pull_request = payload.get("pull_request")
+                head = pull_request.get("head") if isinstance(pull_request, dict) else None
+                source_sha = head.get("sha") if isinstance(head, dict) else ""
+            manifest = evidence_manifest(
+                kind=args.kind,
+                job=full_id,
+                workflow=args.workflow,
+                check_name=check_name,
+                input_fingerprint=effective,
+                facts=facts,
+                run_id=int(os.environ.get("GITHUB_RUN_ID", "0")),
+                run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "0")),
+                source_sha=source_sha,
+                tested_sha=tested_sha,
+                event=event_name,
+                repository_id=int(os.environ.get("GITHUB_REPOSITORY_ID", "0")),
+                output_artifacts=output_artifacts,
+                input_artifacts=input_artifacts,
+            )
+            _write_json(args.output, manifest)
+            print(artifact_name(
+                args.kind, args.workflow, args.job, effective, matrix,
+                manifest["run_attempt"],
+            ))
+            return 0
+
+        manifest = _load_json(args.manifest)
+        input_artifacts = json.loads(args.input_artifacts_json)
+        if not isinstance(input_artifacts, dict):
+            raise ValueError("input artifact identities must be a JSON object")
+        effective = effective_fingerprint(fingerprint, input_artifacts)
+        if effective != args.input_fingerprint:
+            raise ValueError("job inputs changed after planning")
+        verified, reason = verify_manifest(
+            manifest,
+            expected_job=full_id,
+            expected_workflow=args.workflow,
+            expected_check_name=check_name,
+            input_fingerprint=effective,
+            facts=facts,
+            run_id=args.origin_run_id,
+            run_attempt=args.origin_run_attempt,
+            repository_id=args.repository_id,
+            input_artifacts=input_artifacts,
+            source_sha=args.origin_source_sha,
+        )
+        if verified and manifest["output_artifacts"]:
+            if not args.repository or not args.token:
+                verified, reason = False, "output artifact inventory is unavailable"
+            else:
+                try:
+                    current_artifacts = GitHubActionsApi(args.repository, args.token).artifacts()
+                except RuntimeError:
+                    verified, reason = False, "output artifact inventory is unavailable"
+                else:
+                    verified, reason = output_artifacts_available(
+                        manifest["output_artifacts"], current_artifacts,
+                        run_id=args.origin_run_id, repository_id=args.repository_id,
+                    )
+        print(json.dumps({
+            "compatible": verified,
+            "reason": reason,
+            "output_artifacts": manifest.get("output_artifacts", {}) if verified else {},
+        }, sort_keys=True, separators=(",", ":")))
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        parser.exit(2, f"ci-evidence: {exc}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4,7 +4,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
     inputs:
       full_platforms:
@@ -31,6 +31,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 jobs:
   plan-platforms:
     runs-on: ubuntu-latest
@@ -41,6 +42,7 @@ jobs:
       scope: ${{ steps.plan.outputs.scope }}
       platforms_required: ${{ steps.plan.outputs.platforms_required }}
       native_mxc_required: ${{ steps.plan.outputs.native_mxc_required }}
+      scoped_network_required: ${{ steps.plan.outputs.scoped_network_required }}
       run_tui: ${{ steps.plan.outputs.run_tui }}
       run_release: ${{ steps.plan.outputs.run_release }}
       unverified_platforms: ${{ steps.plan.outputs.unverified_platforms }}
@@ -54,9 +56,8 @@ jobs:
       - name: Select platform verification scope
         id: plan
         env:
-          # Temporary maintainer-approved allocation pause. Restore false in a
-          # reviewed change once native macOS capacity is reliable again.
-          MACOS_CI_PAUSED: 'true'
+          # Keep the existing macOS lane in the automatic dependency planner.
+          MACOS_CI_PAUSED: 'false'
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
           MEASURE_WORKSTREAM_PERFORMANCE: ${{ inputs.measure_workstream_performance && 'true' || 'false' }}
@@ -109,6 +110,7 @@ jobs:
               "scope": plan["scope"],
               "platforms_required": str(bool(plan["platforms"])).lower(),
               "native_mxc_required": str(plan["native_mxc"]).lower(),
+              "scoped_network_required": str(plan["scoped_network_required"]).lower(),
               "run_tui": str(plan["run_tui"]).lower(),
               "run_release": str(plan["run_release"]).lower(),
               "unverified_platforms": json.dumps(plan["unverified_platforms"], separators=(",", ":")),
@@ -129,6 +131,7 @@ jobs:
           print("Affected areas: " + (", ".join(plan["components"]) or "none (draft advisory)"))
           print("Selected platforms: " + (", ".join(plan["platforms"]) or "none"))
           print("Windows native MXC: " + ("required" if plan["native_mxc"] else "NOT_RUN"))
+          print("Linux scoped-network native qualification: " + ("required" if plan["scoped_network_required"] else "NOT_RUN"))
           print("OpenTUI checks: " + ("required" if plan["run_tui"] else "NOT_RUN"))
           print("Release profile and bundle: " + ("required" if plan["run_release"] else "NOT_RUN"))
           if plan["unverified_platforms"]:
@@ -225,6 +228,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -242,41 +249,63 @@ jobs:
             target
             examples/opentui-shell/target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+      - name: Install Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Validate reusable platform verification evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-platforms
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Record platform verification attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-platforms
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Check Rust formatting
+        if: steps.ci-evidence.outputs.action != 'reused'
         run: cargo fmt --all -- --check
       - name: Check Rust targets
+        if: steps.ci-evidence.outputs.action != 'reused'
         run: cargo check --all-targets --locked
       - name: Lint Rust targets with Clippy
-        if: runner.os != 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Lint Linux sandbox crate with Clippy
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         run: cargo clippy -p rejentt-sandbox --all-targets --locked -- -D warnings
       - name: Build the headless CLI for the OpenTUI runtime smoke
         id: tui_headless_cli_build
-        if: runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
         run: cargo build --locked --bin rejentt
       - name: Prepare Linux Bubblewrap test helpers
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
           cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
           bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
           printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
       - name: Test Rust targets
-        if: runner.os != 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
         run: cargo test --all-targets --locked
       - name: Check the non-Linux Bubblewrap package target
-        if: runner.os != 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Linux')
         run: cargo check --locked -p rejentt-bwrap --bin rejentt-bwrap
       # Run real native sandbox checks before optional frontend and package smoke tests.
       # A TUI packaging failure must not turn these required confinement checks into skips.
       - name: Verify native macOS Seatbelt filesystem and network boundaries
-        if: runner.os == 'macOS'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'macOS')
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -286,7 +315,7 @@ jobs:
           tools::process::host::tests::real_macos_sandboxed_exec_enforces_filesystem_and_network_modes
           -- --ignored --exact --show-output
       - name: Verify native macOS Seatbelt process session
-        if: runner.os == 'macOS'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'macOS')
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -296,15 +325,16 @@ jobs:
           tools::process::host::tests::real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           -- --ignored --exact --show-output
       - name: Test Linux sandbox crate
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         run: cargo test -p rejentt-sandbox --all-targets --locked
       - name: Test the adapted Unix PTY substrate
-        if: runner.os != 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
         run: cargo test -p rejentt-pty --lib --locked
       - name: Test the native Windows MXC policy adapter
+        if: steps.ci-evidence.outputs.action != 'reused'
         run: cargo test -p rejentt-windows-mxc-sandbox --lib --locked
       - name: Prepare native exec fixture with the bundled Bubblewrap helper
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         shell: bash
         run: |
           set -euo pipefail
@@ -332,7 +362,7 @@ jobs:
           install -m 0755 target/debug/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
           printf 'REJENTT_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
       - name: Verify native Bubblewrap filesystem boundaries
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         timeout-minutes: 3
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -342,7 +372,7 @@ jobs:
           tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
           --ignored --exact --show-output
       - name: Verify native Bubblewrap network boundaries
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         timeout-minutes: 3
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -352,7 +382,7 @@ jobs:
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           --ignored --exact --show-output
       - name: Verify native Bubblewrap process session
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -362,7 +392,7 @@ jobs:
           tools::process::host::tests::real_linux_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           --ignored --exact --show-output
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms)
         timeout-minutes: 5
         shell: bash
         env:
@@ -399,7 +429,7 @@ jobs:
             grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$fixture_dir/result"
           done
       - name: Test connected provider profile settings on Windows
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 5
         run: >-
           cargo test --locked --lib --
@@ -407,7 +437,7 @@ jobs:
           cli::setup::tests::profile_activation_is_exact_reversible_and_does_not_rebind_credentials
           cli::setup::tests::profile_disable_preserves_a_confirmed_add_during_its_prompt
       - name: Verify exact Windows workspace guidance handle boundaries
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -425,11 +455,11 @@ jobs:
             }
           }
       - name: Test native Full Access process lifecycle on Windows
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 5
         run: cargo test --locked --lib tools::process::host::windows::tests -- --show-output
       - name: Verify Windows session output integrity and revocation
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -454,7 +484,7 @@ jobs:
             }
           }
       - name: Verify complete native Windows write-denial ACL and inheritance
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -471,7 +501,7 @@ jobs:
             }
           }
       - name: Verify native unelevated sandbox and shared process session on Windows
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 10
         shell: pwsh
         env:
@@ -485,7 +515,7 @@ jobs:
             throw 'Native Windows unelevated sandbox fixture did not run exactly once and pass.'
           }
       - name: Verify Windows startup uncertainty cannot retry the payload
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -497,25 +527,27 @@ jobs:
             throw 'Windows startup uncertainty regression test did not run'
           }
       - name: Verify explicit Full Access selection without a second console prompt
-        if: runner.os == 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows')
         timeout-minutes: 2
         run: cargo test --locked --test full_access_windows_cli -- --show-output
       - name: Verify explicitly selected Full Access public HTTPS egress
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms)
         timeout-minutes: 3
         run: >-
           cargo test --locked --test full_access_cli
           exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
           -- --ignored --exact --show-output
       - name: Verify external sandbox inherits a caller-owned Linux boundary
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms)
         timeout-minutes: 5
         env:
           REJENTT_EXTERNAL_SANDBOX_BWRAP: target/debug/rejentt-bwrap
         run: bash scripts/verify-external-sandbox-outer-boundary.sh
       - name: Verify that TUI dependencies remain opt-in
+        if: steps.ci-evidence.outputs.action != 'reused'
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Smoke-test optional App Server handshake
+        if: steps.ci-evidence.outputs.action != 'reused'
         shell: bash
         run: |
           set -euo pipefail
@@ -524,7 +556,7 @@ jobs:
           cargo run --locked --no-default-features --features app-server --example app_server_probe
       - name: Test the renderer-independent interactive host
         id: tui_interactive_host
-        if: needs.plan-platforms.outputs.run_tui == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (needs.plan-platforms.outputs.run_tui == 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -534,7 +566,7 @@ jobs:
           cargo test --locked --features interactive-host --test frontend_host -- --show-output
       - name: Verify the shared runtime in the no-video OpenTUI companion
         id: linux_tui_runtime
-        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_tui == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_tui == 'true')
         timeout-minutes: 45
         shell: bash
         run: |
@@ -546,7 +578,7 @@ jobs:
           python3 -B scripts/qualify-realtime-workstream.py "$RUNNER_TEMP/opentui-debug-bundle/rejentt"
       - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
         id: unix_release_bundle
-        if: runner.os != 'Windows' && needs.plan-platforms.outputs.run_release == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_release == 'true')
         timeout-minutes: 50
         shell: bash
         run: |
@@ -559,7 +591,7 @@ jobs:
           fi
       - name: Prepare release-profile native test with bundled Bubblewrap helper
         id: linux_release_native_prepare
-        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -588,7 +620,7 @@ jobs:
           printf 'REJENTT_RELEASE_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
       - name: Verify release-profile bundled Bubblewrap filesystem boundaries
         id: linux_release_native_fs
-        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true')
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -600,7 +632,7 @@ jobs:
           --ignored --exact --show-output
       - name: Verify release-profile bundled Bubblewrap network boundaries
         id: linux_release_native_network
-        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true')
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -611,14 +643,14 @@ jobs:
           --ignored --exact --show-output
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         id: linux_release_package_smoke
-        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true')
         env:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_MEASURE_PACKAGE: '1'
           REJENTT_MEASURE_NATIVE_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance && '30' || '0' }}
         run: bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-release-bundle"
       - name: Measure paired native workstream submission cadence and resources
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_workstream_performance
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_workstream_performance)
         timeout-minutes: 45
         shell: bash
         env:
@@ -652,7 +684,7 @@ jobs:
           bash scripts/measure-workstream-pair.sh "$base_bundle/rejentt-tui" "$candidate/rejentt-tui" "$WORKSTREAM_BASELINE" "$GITHUB_SHA"
       - name: Verify installed sandbox with distribution Bubblewrap
         id: linux_system_bwrap
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms)
         timeout-minutes: 12
         shell: bash
         run: |
@@ -667,7 +699,7 @@ jobs:
           python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
       - name: Build selected Windows OpenTUI bundles from one qualified native source build
         id: windows_bundle_build
-        if: runner.os == 'Windows' && (needs.plan-platforms.outputs.run_tui == 'true' || needs.plan-platforms.outputs.run_release == 'true')
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows' && (needs.plan-platforms.outputs.run_tui == 'true' || needs.plan-platforms.outputs.run_release == 'true'))
         timeout-minutes: 60
         env:
           RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
@@ -690,7 +722,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify installed OpenTUI Windows x64 MSRV chat and console restoration
         id: windows_tui_preview
-        if: runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
         timeout-minutes: 50
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
@@ -700,7 +732,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test release-profile native Windows sandbox and OpenTUI bundle
         id: windows_release_bundle
-        if: runner.os == 'Windows' && needs.plan-platforms.outputs.run_release == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows' && needs.plan-platforms.outputs.run_release == 'true')
         timeout-minutes: 50
         env:
           REJENTT_MEASURE_PACKAGE: '1'
@@ -710,7 +742,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         id: macos_release_package_smoke
-        if: runner.os == 'macOS' && needs.plan-platforms.outputs.run_release == 'true'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'macOS' && needs.plan-platforms.outputs.run_release == 'true')
         env:
           REJENTT_MEASURE_PACKAGE: '1'
         run: |
@@ -718,30 +750,31 @@ jobs:
           python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" --opentui-notices "$bundle/notices/opentui" --native-pty
       - name: Verify installed native macOS Seatbelt effects
         id: macos_installed_sandbox
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms)
         timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
         run: >-
           python3 -B scripts/smoke-installed-native-sandbox.py
           "${{ runner.temp }}/opentui-release-bundle/rejentt"
           --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
       - name: Test Rust documentation examples
-        if: runner.os != 'Windows'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
         run: cargo test --doc --locked
       - name: Verify pinned model catalog input
-        if: matrix.run_catalog
+        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
         run: |
           gzip -dc snapshots/models-dev/upstream-api.json.gz > "$RUNNER_TEMP/models-dev-api.json"
           cargo run --locked --example generate_model_catalog -- --check-upstream "$RUNNER_TEMP/models-dev-api.json"
       - name: Check offline model catalog
-        if: matrix.run_catalog
+        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
         run: cargo run --locked --example generate_model_catalog -- --check
       - name: Test offline model-routing evaluation helpers
-        if: matrix.run_catalog
+        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
         run: python3 -m unittest discover -s tests -p 'test_*.py'
       - name: Test CI completion signals without network access
-        if: runner.os == 'Linux'
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         run: python3 -B tests/test_ci_completion_signal.py
       - name: Check patch whitespace
+        if: steps.ci-evidence.outputs.action != 'reused'
         shell: bash
         run: |
           # Preserve the pinned upstream license text verbatim, including its original spacing.
@@ -749,8 +782,24 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
-      - name: Verify selected TUI and release checks executed
+      - name: Record successful platform verification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-platforms
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report platform verification state
         if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Platform verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify selected TUI and release checks executed
+        if: steps.ci-evidence.outputs.action != 'reused' && always()
         env:
           RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
           RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
@@ -776,18 +825,35 @@ jobs:
     needs: plan-platforms
     if: >-
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
-      needs.plan-platforms.outputs.platforms_required == 'true' &&
-      contains(needs.plan-platforms.outputs.platforms, 'ubuntu-22.04')
+      needs.plan-platforms.outputs.scoped_network_required == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - name: Validate reusable scoped-network qualification evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-scoped-network-native
+          token: ${{ github.token }}
+      - name: Record scoped-network qualification attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-scoped-network-native
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Prepare Linux delegated cgroup and Bubblewrap native fixture
+        if: steps.ci-evidence.outputs.action == 'execute'
         timeout-minutes: 20
         shell: bash
         run: |
@@ -844,6 +910,7 @@ jobs:
           printf 'os=%s\narchitecture=%s\nsystemd=%s\nhead=%s\n' "$VERSION_ID" "$(uname -m)" "$systemd_version" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
           printf 'REJENTT_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
       - name: Verify native generic scoped TCP effects and cleanup
+        if: steps.ci-evidence.outputs.action == 'execute'
         timeout-minutes: 20
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -888,6 +955,21 @@ jobs:
               "/sys/fs/cgroup$manager_group" "$manager_unit" \
               >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record successful scoped-network qualification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-scoped-network-native
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report scoped-network qualification state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Scoped-network qualification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
   verify-windows-native-mxc:
     # Windows Server 2025 x64 does not expose the PSEC API used by the pinned
     # MXC ProcessContainer backend. Keep actual native qualification on the
@@ -899,6 +981,10 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
@@ -1025,6 +1111,7 @@ jobs:
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
           SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}
           NATIVE_MXC_REQUIRED: ${{ needs.plan-platforms.outputs.native_mxc_required }}
+          SCOPED_NETWORK_REQUIRED: ${{ needs.plan-platforms.outputs.scoped_network_required }}
           NATIVE_WINDOWS_RESULT: ${{ needs.verify-windows-native-mxc.result }}
           RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
           RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
@@ -1049,6 +1136,10 @@ jobs:
           case "$PLATFORMS_REQUIRED:$NATIVE_MXC_REQUIRED" in
             true:true|true:false|false:true|false:false) ;;
             *) echo '::error::The impact planner returned invalid selected-check requirements.'; exit 1 ;;
+          esac
+          case "$SCOPED_NETWORK_REQUIRED" in
+            true|false) ;;
+            *) echo '::error::The impact planner returned invalid scoped-network selection.'; exit 1 ;;
           esac
           case "$RUN_TUI:$RUN_RELEASE:$RELEASE_QUALIFICATION" in
             true:true:true|true:true:false|true:false:false|false:true:false|false:false:false) ;;
@@ -1125,6 +1216,7 @@ jobs:
           fi
           if [ "$RUN_EVENT" != pull_request ]; then
             if [ "$PLATFORMS_REQUIRED" != true ] || [ "$NATIVE_MXC_REQUIRED" != true ] ||
+               [ "$SCOPED_NETWORK_REQUIRED" != true ] ||
                [ "$RUN_TUI" != true ] || [ "$RUN_RELEASE" != true ]; then
               echo '::error::Main and manual runs must retain broad native, TUI, and release verification.'
               exit 1
@@ -1158,7 +1250,7 @@ jobs:
             echo "::error::Unselected platform job had an unexpected result ($PLATFORM_RESULT)."
             exit 1
           fi
-          if [[ "$SELECTED_PLATFORMS" == *ubuntu-22.04* ]]; then
+          if [ "$SCOPED_NETWORK_REQUIRED" = true ]; then
             if [ "$SCOPED_NETWORK_NATIVE_RESULT" != success ]; then
               echo "::error::Required native scoped-network Linux qualification did not pass ($SCOPED_NETWORK_NATIVE_RESULT)."
               exit 1
@@ -1179,7 +1271,7 @@ jobs:
             echo 'Documentation-only Verify plan: product, native and release qualification are NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$UNVERIFIED_PLATFORMS" = '["macos"]' ]; then
-            echo 'macOS native qualification: NOT_RUN under the current temporary CI pause; full-platform manual qualification remains required before release.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'macOS native qualification: NOT_RUN in this selected scope; full-platform manual qualification remains required before release.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$RUN_RELEASE" = false ]; then
             echo 'Release-profile and package qualification: NOT_RUN in this PR scope; main-push and explicit manual qualification retain these checks.' >> "$GITHUB_STEP_SUMMARY"

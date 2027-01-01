@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 # Supersede only runs for the same PR; preserve every main push, schedule,
 # and manual run as independent verification evidence.
@@ -15,6 +15,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   msrv:
@@ -24,6 +25,10 @@ jobs:
     timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
       - name: Read rust-version from Cargo.toml
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version = \"\(.*\)\"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
@@ -46,15 +51,49 @@ jobs:
             ~/.cargo/git/db
             target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-msrv-${{ steps.msrv.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+      - name: Validate reusable MSRV evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: msrv.yml
+          job: msrv
+          token: ${{ github.token }}
+      - name: Record MSRV execution attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: msrv.yml
+          job: msrv
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Test all targets with the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute'
         run: cargo test --all-targets --locked
       - name: Check the optional App Server binary and probe on the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute'
         run: cargo check --locked --no-default-features --features app-server-websocket --bin rejentt-app-server --example app_server_probe
       - name: Qualify the isolated OpenTUI native renderer on Linux
-        if: hashFiles('examples/opentui-shell/Cargo.toml') != ''
+        if: steps.ci-evidence.outputs.action == 'execute' && hashFiles('examples/opentui-shell/Cargo.toml') != ''
         timeout-minutes: 45
         run: bash scripts/check-opentui-shell.sh
       - name: Test Linux sandbox crate with the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute'
         run: cargo test -p rejentt-sandbox --all-targets --locked
       - name: Test documentation examples with the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute'
         run: cargo test --doc --locked
+      - name: Record successful MSRV evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: msrv.yml
+          job: msrv
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report MSRV verification state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "MSRV verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"

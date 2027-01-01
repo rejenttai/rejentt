@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Shared, fail-closed workflow/job registry and incremental planning rules."""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+
+
+WORKFLOW_ENTRY_KEYS = {"owner", "tier", "selection", "jobs"}
+JOB_ENTRY_KEYS = {
+    "selection", "inputs", "depends_on", "inputs_from", "runner", "toolchain", "check_name",
+}
+OPTIONAL_JOB_ENTRY_KEYS = {"max_age_hours", "matrix_lanes", "reusable"}
+
+
+def _workflow_job_ids(path: Path) -> set[str]:
+    """Read job IDs without a YAML dependency; reject syntax the reader cannot prove."""
+    jobs: set[str] = set()
+    in_jobs = False
+    found_jobs = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not in_jobs:
+            if line == "jobs:":
+                in_jobs = True
+                found_jobs = True
+            continue
+        if line and not line[0].isspace():
+            break
+        if line.startswith("  ") and not line.startswith("   "):
+            match = re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)
+            if match:
+                jobs.add(match.group(1))
+    if not found_jobs or not jobs:
+        raise ValueError(f"workflow has no readable job inventory: {path.name}")
+    return jobs
+
+
+def _safe_input_glob(pattern: object) -> bool:
+    if not isinstance(pattern, str) or not pattern or pattern.startswith("/") or "\\" in pattern:
+        return False
+    parts = PurePosixPath(pattern).parts
+    return bool(parts) and all(part not in ("", ".", "..") for part in parts)
+
+
+def _all_job_ids(workflows: dict) -> set[str]:
+    return {
+        f"{workflow_name}::{job_id}"
+        for workflow_name, workflow in workflows.items()
+        for job_id in workflow["jobs"]
+    }
+
+
+def _validate_dependency_graph(workflows: dict) -> None:
+    full_ids = _all_job_ids(workflows)
+    edges: dict[str, set[str]] = {}
+    for workflow_name, workflow in workflows.items():
+        for job_id, spec in workflow["jobs"].items():
+            full_id = f"{workflow_name}::{job_id}"
+            dependencies = set()
+            for dependency in spec["depends_on"]:
+                if not isinstance(dependency, str) or not dependency:
+                    raise ValueError(f"invalid dependency for {full_id}")
+                target = dependency if "::" in dependency else f"{workflow_name}::{dependency}"
+                if target not in full_ids:
+                    raise ValueError(f"unknown dependency {dependency!r} for {full_id}")
+                dependencies.add(target)
+            edges[full_id] = dependencies
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(job: str) -> None:
+        if job in visiting:
+            raise ValueError(f"dependency cycle at {job}")
+        if job in visited:
+            return
+        visiting.add(job)
+        for dependency in edges[job]:
+            visit(dependency)
+        visiting.remove(job)
+        visited.add(job)
+
+    for job in sorted(edges):
+        visit(job)
+
+
+def load_registry(repo_root: Path) -> dict:
+    """Validate complete workflow and job registration before any selection."""
+    root = Path(repo_root)
+    manifest_path = root / ".github/ci-workflows.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("version") != 2 or not isinstance(manifest.get("workflows"), dict):
+        raise ValueError("invalid CI workflow/job registry")
+    shared = manifest.get("shared_inputs")
+    if not isinstance(shared, list) or not shared or any(not _safe_input_glob(item) for item in shared):
+        raise ValueError("invalid shared CI input declarations")
+    non_verification = manifest.get("non_verification_inputs", [])
+    if (not isinstance(non_verification, list)
+            or any(not _safe_input_glob(item) for item in non_verification)):
+        raise ValueError("invalid explicitly non-verification input declarations")
+
+    workflows = manifest["workflows"]
+    workflow_directory = root / ".github/workflows"
+    actual_workflows = {
+        path.name for path in workflow_directory.iterdir()
+        if path.is_file() and path.suffix in {".yml", ".yaml"}
+    }
+    if actual_workflows != set(workflows):
+        raise ValueError(
+            f"unregistered/missing workflows: {sorted(actual_workflows ^ set(workflows))}"
+        )
+
+    for workflow_name, workflow in workflows.items():
+        if not isinstance(workflow, dict) or set(workflow) != WORKFLOW_ENTRY_KEYS:
+            raise ValueError(f"invalid contract entry for {workflow_name}")
+        if not isinstance(workflow["owner"], str) or not workflow["owner"].strip():
+            raise ValueError(f"missing workflow owner: {workflow_name}")
+        tier = workflow["tier"]
+        selection = workflow["selection"]
+        allowed_workflow_selection = {
+            "verification": {"platforms", "always", "existing-trigger"},
+            "operational": {"existing-trigger"},
+            "explicit": {"existing-trigger"},
+        }
+        if tier not in allowed_workflow_selection or selection not in allowed_workflow_selection[tier]:
+            raise ValueError(f"invalid workflow selection: {workflow_name}")
+
+        jobs = workflow["jobs"]
+        if not isinstance(jobs, dict):
+            raise ValueError(f"missing job registry: {workflow_name}")
+        actual_jobs = _workflow_job_ids(workflow_directory / workflow_name)
+        if actual_jobs != set(jobs):
+            raise ValueError(
+                f"unregistered/missing jobs in {workflow_name}: {sorted(actual_jobs ^ set(jobs))}"
+            )
+        for job_id, spec in jobs.items():
+            full_id = f"{workflow_name}::{job_id}"
+            if not isinstance(spec, dict) or not JOB_ENTRY_KEYS.issubset(spec):
+                raise ValueError(f"invalid job contract for {full_id}")
+            if set(spec) - (JOB_ENTRY_KEYS | OPTIONAL_JOB_ENTRY_KEYS):
+                raise ValueError(f"unknown job contract field for {full_id}")
+            if not isinstance(spec["inputs"], list) or not spec["inputs"]:
+                raise ValueError(f"missing input declaration for {full_id}")
+            if any(not _safe_input_glob(pattern) for pattern in spec["inputs"]):
+                raise ValueError(f"invalid input declaration for {full_id}")
+            if spec["selection"] not in {"always", "impact", "manual", "existing-trigger"}:
+                raise ValueError(f"invalid job selection for {full_id}")
+            if tier == "operational" and spec["selection"] != "existing-trigger":
+                raise ValueError(f"operational job may not be automatically selected: {full_id}")
+            if tier == "explicit" and spec["selection"] not in {"manual", "existing-trigger"}:
+                raise ValueError(f"explicit job may not be automatically selected: {full_id}")
+            if not isinstance(spec["depends_on"], list):
+                raise ValueError(f"invalid job dependencies for {full_id}")
+            if not isinstance(spec["inputs_from"], list):
+                raise ValueError(f"invalid job input dependencies for {full_id}")
+            if not set(spec["inputs_from"]).issubset(set(spec["depends_on"])):
+                raise ValueError(f"job input dependencies must be declared in depends_on for {full_id}")
+            for field in ("runner", "toolchain"):
+                if not isinstance(spec[field], str) or not spec[field].strip():
+                    raise ValueError(f"missing {field} declaration for {full_id}")
+            if not isinstance(spec["check_name"], str) or not spec["check_name"].strip():
+                raise ValueError(f"missing stable check identity for {full_id}")
+            if "max_age_hours" in spec and (
+                not isinstance(spec["max_age_hours"], int) or spec["max_age_hours"] < 1
+            ):
+                raise ValueError(f"invalid evidence freshness for {full_id}")
+            if "reusable" in spec and type(spec["reusable"]) is not bool:
+                raise ValueError(f"invalid evidence reuse policy for {full_id}")
+            if "matrix_lanes" in spec:
+                lanes = spec["matrix_lanes"]
+                if (not isinstance(lanes, list) or not lanes
+                        or any(not isinstance(lane, dict) or not lane for lane in lanes)
+                        or len({json.dumps(lane, sort_keys=True) for lane in lanes}) != len(lanes)):
+                    raise ValueError(f"invalid matrix lane registration for {full_id}")
+                try:
+                    lane_check_names = [_expand_check_name(spec["check_name"], lane) for lane in lanes]
+                except ValueError as exc:
+                    raise ValueError(f"invalid matrix check identity for {full_id}") from exc
+                if len(set(lane_check_names)) != len(lane_check_names):
+                    raise ValueError(f"matrix lanes collide on check identity for {full_id}")
+
+    _validate_dependency_graph(workflows)
+    if workflows.get("verify.yml", {}).get("selection") != "platforms":
+        raise ValueError("the existing Verify impact gate must remain registered")
+    return manifest
+
+
+def input_matches(pattern: str, path: str) -> bool:
+    """Match one declared repo-relative input glob against a changed path."""
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def changed_paths_for_event(repo_root: Path, event: str, payload: dict) -> tuple[list[str], bool, str]:
+    """Read exact merge/push changes; incomplete Git evidence requests full work."""
+    root = Path(repo_root)
+    if event == "pull_request":
+        pull_request = payload.get("pull_request") if isinstance(payload, dict) else None
+        base_info = (pull_request or {}).get("base") if isinstance(pull_request, dict) else None
+        head_info = (pull_request or {}).get("head") if isinstance(pull_request, dict) else None
+        base = base_info.get("sha") if isinstance(base_info, dict) else None
+        head = head_info.get("sha") if isinstance(head_info, dict) else None
+        if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+            return [], True, "pull-request base revision unavailable"
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+            return [], True, "pull-request head revision unavailable"
+        try:
+            parents = subprocess.check_output(
+                ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
+                cwd=root, stderr=subprocess.DEVNULL,
+            ).decode("ascii").split()
+            if parents[1:] != [base, head]:
+                return [], True, "checkout is not the exact pull-request merge"
+            left = base
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            return [], True, "exact pull-request merge parents unavailable"
+    elif event == "push":
+        before = payload.get("before") if isinstance(payload, dict) else None
+        after = payload.get("after") if isinstance(payload, dict) else None
+        if (not isinstance(before, str) or not re.fullmatch(r"[0-9a-f]{40}", before)
+                or not isinstance(after, str) or not re.fullmatch(r"[0-9a-f]{40}", after)):
+            return [], True, "push revisions unavailable"
+        try:
+            actual = subprocess.check_output(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=root,
+                stderr=subprocess.DEVNULL,
+            ).decode("ascii").strip()
+            if actual != after:
+                return [], True, "checkout does not match pushed revision"
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            return [], True, "pushed revision unavailable"
+        left = before
+    else:
+        return [], True, "event has no automatic change base"
+
+    try:
+        raw = subprocess.check_output(
+            ["git", "diff", "--name-status", "-z", "--find-renames", left, "HEAD"],
+            cwd=root, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return [], True, "changed path diff unavailable"
+    tokens = raw.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    paths: list[str] = []
+    index = 0
+    try:
+        while index < len(tokens):
+            status = tokens[index].decode("ascii")
+            index += 1
+            count = 2 if status.startswith("R") and status[1:].isdigit() else 1
+            if status not in {"A", "M", "D"} and count != 2:
+                return [], True, "unsupported Git change status"
+            items = tokens[index:index + count]
+            if len(items) != count:
+                return [], True, "incomplete Git change record"
+            decoded = [item.decode("utf-8") for item in items]
+            if any(not _safe_input_glob(path) or any(char in path for char in "*?[]")
+                   for path in decoded):
+                return [], True, "unsafe changed repository path"
+            paths.extend(decoded)
+            index += count
+    except UnicodeDecodeError:
+        return [], True, "changed path is not valid UTF-8"
+    return paths, False, "exact event diff"
+
+
+def input_digest(job_id: str, *, files: dict[str, str], runner: str,
+                 toolchain: str, matrix: dict | None = None,
+                 dependencies: dict[str, str] | None = None) -> str:
+    """Hash the declared file blobs and exact execution contract canonically."""
+    body = {
+        "schema": 1,
+        "job": job_id,
+        "files": [[path, files[path]] for path in sorted(files)],
+        "runner": runner,
+        "toolchain": toolchain,
+        "matrix": matrix or {},
+        "dependencies": dependencies or {},
+    }
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def tracked_tree_files(repo_root: Path, revision: str = "HEAD") -> dict[str, str]:
+    """Return exact Git tree object identities without following repository symlinks."""
+    output = subprocess.check_output(
+        ["git", "ls-tree", "-r", "-z", "--full-tree", revision],
+        cwd=repo_root,
+        stderr=subprocess.DEVNULL,
+    )
+    result: dict[str, str] = {}
+    for record in output.split(b"\0"):
+        if not record:
+            continue
+        metadata, raw_path = record.split(b"\t", 1)
+        mode, kind, object_id = metadata.decode("ascii").split()
+        path = raw_path.decode("utf-8")
+        result[path] = f"{mode}:{kind}:{object_id}"
+    return result
+
+
+def _matrix_suffix(matrix: dict | None) -> str:
+    if not matrix:
+        return ""
+    parts = [f"{key}={_matrix_value(matrix[key])}" for key in sorted(matrix)]
+    return "[" + ",".join(parts) + "]"
+
+
+def _matrix_value(value: object) -> str:
+    return str(value).lower() if type(value) is bool else str(value)
+
+
+def _job_instances(registry: dict) -> dict[str, dict]:
+    """Expand registered matrix jobs to stable independently evidenced lanes."""
+    bases: dict[str, dict] = {}
+    instances: dict[str, dict] = {}
+    base_instances: dict[str, list[str]] = {}
+    for workflow_name, workflow in registry["workflows"].items():
+        for job_id, spec in workflow["jobs"].items():
+            base_id = f"{workflow_name}::{job_id}"
+            bases[base_id] = {"workflow": workflow_name, "id": job_id,
+                              "tier": workflow["tier"], "spec": spec}
+            lanes = spec.get("matrix_lanes", [None])
+            instance_ids = []
+            for lane in lanes:
+                full_id = base_id + _matrix_suffix(lane)
+                instance_ids.append(full_id)
+                instances[full_id] = {**bases[base_id], "base_id": base_id,
+                                      "matrix": lane, "dependencies": set()}
+            base_instances[base_id] = instance_ids
+
+    for full_id, job in instances.items():
+        for dependency in job["spec"]["depends_on"]:
+            target_base = dependency if "::" in dependency else f"{job['workflow']}::{dependency}"
+            targets = base_instances[target_base]
+            matching_lane = [
+                target for target in targets
+                if instances[target]["matrix"] == job["matrix"] and job["matrix"] is not None
+            ]
+            job["dependencies"].update(matching_lane or targets)
+        job["input_dependencies"] = set()
+        for dependency in job["spec"]["inputs_from"]:
+            target_base = dependency if "::" in dependency else f"{job['workflow']}::{dependency}"
+            targets = base_instances[target_base]
+            matching_lane = [
+                target for target in targets
+                if instances[target]["matrix"] == job["matrix"] and job["matrix"] is not None
+            ]
+            job["input_dependencies"].update(matching_lane or targets)
+    return instances
+
+
+def fingerprint_jobs(repo_root: Path, registry: dict, *, revision: str = "HEAD",
+                     matrix_by_job: dict[str, dict] | None = None) -> dict[str, str]:
+    """Build a complete declared-input fingerprint for every registered job."""
+    matrix_by_job = matrix_by_job or {}
+    tree = tracked_tree_files(repo_root, revision)
+    jobs = _job_instances(registry)
+
+    fingerprints: dict[str, str] = {}
+    remaining = set(jobs)
+    while remaining:
+        ready = sorted(
+            job_id for job_id in remaining
+            if jobs[job_id]["input_dependencies"].issubset(fingerprints)
+        )
+        if not ready:
+            raise ValueError("dependency cycle while fingerprinting registered jobs")
+        for full_id in ready:
+            job = jobs[full_id]
+            spec = job["spec"]
+            patterns = [*registry["shared_inputs"], *spec["inputs"]]
+            files = {
+                path: object_id
+                for path, object_id in tree.items()
+                if any(input_matches(pattern, path) for pattern in patterns)
+            }
+            dependency_fingerprints = {
+                dependency: fingerprints[dependency]
+                for dependency in sorted(job["input_dependencies"])
+            }
+            fingerprints[full_id] = input_digest(
+                full_id,
+                files=files,
+                runner=spec["runner"],
+                toolchain=spec["toolchain"],
+                matrix=matrix_by_job.get(full_id, job["matrix"]),
+                dependencies=dependency_fingerprints,
+            )
+            remaining.remove(full_id)
+    return fingerprints
+
+
+def plan_jobs(registry: dict, changed_paths: list[str], *,
+              evidence: dict[str, dict] | None = None,
+              fingerprints: dict[str, str] | None = None,
+              selected_workflows: set[str] | None = None,
+              selected_lanes: dict[str, set[str]] | None = None,
+              fallback: bool = False) -> dict:
+    """Select affected jobs, close dependencies, and require valid evidence otherwise."""
+    evidence = evidence or {}
+    fingerprints = fingerprints or {}
+    selected_workflows = selected_workflows or set(registry["workflows"])
+    selected_lanes = selected_lanes or {}
+    jobs = _job_instances(registry)
+
+    changed = set(changed_paths)
+    covered: set[str] = set()
+    directly_affected: set[str] = set()
+    for full_id, job in jobs.items():
+        if job["tier"] != "verification":
+            continue
+        patterns = [*registry["shared_inputs"], *job["spec"]["inputs"]]
+        matches = {path for path in changed if any(input_matches(pattern, path) for pattern in patterns)}
+        covered.update(matches)
+        if matches and job["spec"]["selection"] in {"impact", "always"}:
+            directly_affected.add(full_id)
+
+    non_verification = registry.get("non_verification_inputs", [])
+    explicitly_unaffected = {
+        path for path in changed
+        if any(input_matches(pattern, path) for pattern in non_verification)
+    }
+    unknown_paths = changed - covered - explicitly_unaffected
+    conservative = fallback or bool(unknown_paths)
+    if conservative:
+        directly_affected = {
+            full_id for full_id, job in jobs.items()
+            if job["tier"] == "verification"
+            and job["spec"]["selection"] in {"impact", "always"}
+        }
+
+    # Impact flows from a producer to its dependent jobs. A downstream-only
+    # change may still restore and reuse an unchanged producer artifact.
+    affected = set(directly_affected)
+    dependents: dict[str, set[str]] = {job_id: set() for job_id in jobs}
+    for job_id, job in jobs.items():
+        for dependency in job["dependencies"]:
+            dependents[dependency].add(job_id)
+    pending = list(directly_affected)
+    while pending:
+        current = pending.pop()
+        for dependent in dependents[current]:
+            if (dependent not in affected
+                    and jobs[dependent]["tier"] == "verification"
+                    and jobs[dependent]["spec"]["selection"] in {"impact", "always"}):
+                affected.add(dependent)
+                pending.append(dependent)
+
+    # Evaluate dependencies before dependents. Existing evidence is only a
+    # candidate; the runtime evidence adapter must authenticate its run/job.
+    states: dict[str, dict] = {}
+    remaining = set(jobs)
+    while remaining:
+        ready = sorted(
+            job_id for job_id in remaining
+            if jobs[job_id]["dependencies"].issubset(states)
+        )
+        if not ready:
+            raise ValueError("dependency cycle in validated CI registry")
+        for full_id in ready:
+            job = jobs[full_id]
+            spec = job["spec"]
+            workflow_selected = job["workflow"] in selected_workflows
+            lane_identity = _matrix_suffix(job["matrix"]).strip("[]")
+            lane_selected = (
+                job["matrix"] is None
+                or full_id not in selected_lanes
+                and job["base_id"] not in selected_lanes
+                or lane_identity in selected_lanes.get(full_id, set())
+                or lane_identity in selected_lanes.get(job["base_id"], set())
+            )
+            auto = job["tier"] == "verification" and spec["selection"] in {"impact", "always"}
+            old = evidence.get(full_id)
+            fingerprint = fingerprints.get(full_id)
+            dependencies_ready = all(
+                states[dependency]["state"] in {"reused", "unaffected"}
+                for dependency in job["input_dependencies"]
+            )
+            if not workflow_selected or not lane_selected:
+                state, reason = "not-applicable", "workflow trigger did not select this workflow"
+            elif job["tier"] != "verification" or spec["selection"] in {"manual", "existing-trigger"}:
+                state, reason = "not-applicable", "preserved explicit or operational trigger"
+            elif spec["selection"] == "always":
+                state, reason = "execute", "registered planner or aggregate gate"
+            elif conservative:
+                state, reason = "execute", "unknown or incomplete inputs require full verification"
+            elif full_id in affected:
+                state, reason = "execute", "direct or transitive input impact"
+            elif spec.get("reusable", True) is False:
+                state, reason = "unaffected", "dynamic native host evidence is reacquired only when its inputs are in scope"
+            elif not dependencies_ready:
+                state, reason = "execute", "required dependency evidence is not reusable"
+            elif not old:
+                state, reason = "execute", "previous valid evidence unavailable"
+            elif not fingerprint or old.get("input_fingerprint") != fingerprint:
+                state, reason = "execute", "evidence fingerprint is missing or stale"
+            elif old.get("state") != "success" or old.get("trusted") is not True:
+                state, reason = "execute", "evidence is incomplete or untrusted"
+            elif old.get("compatible") is not True:
+                state, reason = "execute", "runner or evidence compatibility is unavailable"
+            else:
+                state, reason = "reused", "compatible authenticated evidence"
+            states[full_id] = {"state": state, "reason": reason,
+                               "input_fingerprint": fingerprint,
+                               "matrix": job["matrix"],
+                               "check_name": spec["check_name"] if job["matrix"] is None else _expand_check_name(spec["check_name"], job["matrix"])}
+            remaining.remove(full_id)
+
+    return {
+        "schema": 1,
+        "fallback": conservative,
+        "unknown_paths": sorted(unknown_paths),
+        "affected_jobs": sorted(affected),
+        "jobs": states,
+    }
+
+
+def _expand_check_name(template: str, matrix: dict) -> str:
+    result = template
+    for key, value in matrix.items():
+        result = result.replace("{matrix." + key + "}", _matrix_value(value))
+    if "{matrix." in result:
+        raise ValueError("unresolved matrix placeholder in registered check identity")
+    return result

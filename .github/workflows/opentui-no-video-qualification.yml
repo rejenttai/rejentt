@@ -2,7 +2,7 @@ name: OpenTUI no-video qualification
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, edited]
     paths:
       - '.github/workflows/opentui-no-video-qualification.yml'
       - 'scripts/qualify-opentui-no-video.py'
@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: opentui-no-video-pr-${{ github.event.pull_request.number }}
@@ -54,6 +55,23 @@ jobs:
           python-version: '3.12'
       - name: Install the Product MSRV
         run: rustup toolchain install 1.94.1 --profile minimal
+      - name: Register this explicit native qualification attempt
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Record OpenTUI qualification attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Test the qualification helpers
         shell: bash
         run: |
@@ -120,3 +138,12 @@ jobs:
             --opentui-notices "$bundle/notices/opentui" --check-workspace-unavailable `
             --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record successful OpenTUI qualification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
