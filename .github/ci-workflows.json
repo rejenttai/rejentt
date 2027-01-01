@@ -97,6 +97,9 @@
           ],
           "matrix_lane_inputs": {
             "os=ubuntu-22.04,run_catalog=true": {
+              "include": [
+                "snapshots/models-dev/**"
+              ],
               "exclude": [
                 "crates/rejentt-sandbox/src/macos/**",
                 "crates/rejentt-sandbox/src/macos_exec.rs",
@@ -139,6 +142,72 @@
               ]
             }
           }
+        },
+        "verify-integrity": {
+          "selection": "impact",
+          "inputs": [
+            ".github/**",
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "docs/third-party-licenses.md"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3.12+git",
+          "check_name": "verify-integrity"
+        },
+        "verify-model-catalog": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "snapshots/models-dev/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs"
+          ],
+          "depends_on": [
+            "plan-platforms",
+            "verify-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "ubuntu-22.04",
+          "toolchain": "rust-stable+python3.12",
+          "check_name": "verify-model-catalog"
         },
         "verify-scoped-network-native": {
           "selection": "impact",
@@ -241,6 +310,8 @@
             "plan-platforms",
             "verify-platforms",
             "verify-tui-release",
+            "verify-model-catalog",
+            "verify-integrity",
             "verify-windows-native-mxc",
             "verify-scoped-network-native",
             "qualify-managed-connect"

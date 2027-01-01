@@ -33,7 +33,8 @@ class WorkflowRegistryTests(unittest.TestCase):
         )
         self.assertEqual(set(verify_jobs), {
             "plan-platforms", "qualify-managed-connect", "verify-platforms", "verify-tui-release",
-            "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
+            "verify-model-catalog", "verify-integrity", "verify-scoped-network-native",
+            "verify-windows-native-mxc", "verify",
         })
 
     def test_tui_release_qualification_is_an_independent_platform_job(self):
@@ -106,8 +107,8 @@ class WorkflowRegistryTests(unittest.TestCase):
             original = workflow.read_text(encoding="utf-8")
             workflow.write_text(
                 original.replace(
-                    "verify-tui-release, verify-windows-native-mxc",
-                    "verify-windows-native-mxc",
+                    "verify-tui-release, verify-model-catalog, verify-integrity, verify-windows-native-mxc",
+                    "verify-model-catalog, verify-integrity, verify-windows-native-mxc",
                     1,
                 ),
                 encoding="utf-8",
@@ -308,6 +309,19 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertEqual(result["jobs"][windows]["check_name"],
                          "verify-platforms (windows-latest, false)")
 
+    def test_model_catalog_snapshot_selects_only_catalog_and_linux_lane(self):
+        result = self.plan_after_changed_inputs(["snapshots/models-dev/api.json"])
+        linux = "verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"
+        windows = "verify.yml::verify-platforms[os=windows-latest,run_catalog=false]"
+        macos = "verify.yml::verify-platforms[os=macos-15,run_catalog=false]"
+        catalog = "verify.yml::verify-model-catalog"
+        integrity = "verify.yml::verify-integrity"
+        self.assertEqual(result["jobs"][linux]["state"], "execute")
+        self.assertEqual(result["jobs"][windows]["state"], "reused")
+        self.assertEqual(result["jobs"][macos]["state"], "reused")
+        self.assertEqual(result["jobs"][catalog]["state"], "execute")
+        self.assertEqual(result["jobs"][integrity]["state"], "reused")
+
     def test_msrv_matrix_inputs_select_only_the_affected_suite(self):
         result = self.plan_after_changed_inputs(["examples/opentui-shell/src/main.rs"])
         for suite in ("all-targets", "app-server", "sandbox", "docs"):
@@ -396,8 +410,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (24, 15, 7, 2))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 37.5, places=1)
+                         (26, 17, 7, 2))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 34.6, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 

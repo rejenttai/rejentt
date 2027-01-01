@@ -65,7 +65,7 @@ recorded prior results cannot replace current host admission assertions.
 
 | Workflow | Incremental behavior | Authorization and stable checks |
 | --- | --- | --- |
-| Verify | Registry-driven core, TUI/release and native-job selection; each platform lane validates exact evidence before running product checks; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, all three platform evidence checks for non-doc code changes, and manual release qualification remain. |
+| Verify | Registry-driven core, model/Python and repository-integrity jobs, TUI/release and native-job selection; each reusable lane validates exact evidence before running product checks; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, platform evidence checks for non-doc code changes, and manual release qualification remain. |
 | MSRV, Coverage, CodeQL, Audit | Each job validates the shared graph and reuses only compatible job evidence. MSRV and Audit gates inspect every registered dependency result. Audit and CodeQL evidence expires after 24 hours. | Existing `msrv`, `coverage`, CodeQL and `audit` identities remain; scheduled security runs remain enabled. |
 | Ubuntu installation | Build and test are separate jobs. The test fingerprint includes the exact immutable candidate artifact from the build job. | The `rehearse-local-install` aggregate checks every registered dependency result. |
 | OpenTUI and native resource qualification | Registered with exact matrix/input contracts. OpenTUI records each explicitly admitted lane. Native resource suites keep their reviewed workflow inputs and candidate checks. | Manual and narrowly scoped qualification triggers remain explicit; they are not made automatic by the inventory. |
@@ -73,7 +73,7 @@ recorded prior results cannot replace current host admission assertions.
 
 ## Inventory-to-implementation coverage
 
-The registry currently validates 10 workflow files, 20 declared jobs and 31
+The registry currently validates 10 workflow files, 22 declared jobs and 33
 expanded job instances. Its exact workflow/job inventory rejects unregistered
 jobs. The input globs and dependencies are the planner contract; changed paths
 that match no declared verification input trigger conservative full
@@ -83,6 +83,8 @@ verification.
 | --- | --- |
 | `verify.yml::plan-platforms` | Runs for each Verify event, checks the registry and exact PR merge diff, and emits matrix and native-selection outputs. |
 | `verify.yml::verify-platforms` (Linux, macOS, Windows) | Core and native platform checks with per-lane evidence and receipts; compatible lane evidence can be reused. |
+| `verify.yml::verify-integrity` | Independently records and reuses exact patch whitespace, pinned upstream license hash and completion-signal evidence. |
+| `verify.yml::verify-model-catalog` | Independently retries the pinned/offline model catalog and Python helper suite with its own exact evidence receipt. |
 | `verify.yml::verify-tui-release` (Linux, macOS, Windows) | Independent TUI and release/package job; waits for the core platform matrix so it can reuse the per-platform Cargo cache. Its lane evidence is independent and retryable. |
 | `verify.yml::verify-scoped-network-native` | Runs when its registered Linux/native inputs are affected; performs fresh host qualification and never reuses host evidence. |
 | `verify.yml::verify-windows-native-mxc` | Runs when registered Windows/native inputs are affected; preserves the existing exact WFP and cleanup assertions and always performs fresh host qualification. |
@@ -129,9 +131,9 @@ uses a 24-hour limit. Runner-image or toolchain changes invalidate reuse.
 ## Verification status and measurement
 
 The local planner fixture `docs/third-party-licenses.md` uses a full-run
-baseline of 24 automatic verification job instances. With compatible prior
-receipts, the registry plan executes 15 jobs, reuses 7, and marks 2 dynamic host
-checks unaffected (37.5% fewer job executions for that fixture). The planner
+baseline of 26 automatic verification job instances. With compatible prior
+receipts, the registry plan executes 17 jobs, reuses 7, and marks 2 dynamic host
+checks unaffected (34.6% fewer job executions for that fixture). The planner
 test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. Verify-gate tests also reject missing, extra, failed or

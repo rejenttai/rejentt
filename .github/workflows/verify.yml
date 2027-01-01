@@ -204,6 +204,141 @@ jobs:
             fi
           done
           exit "$status"
+  verify-integrity:
+    needs: plan-platforms
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.plan-platforms.outputs.platforms_required == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Validate reusable integrity evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-integrity
+          token: ${{ github.token }}
+      - name: Record repository integrity attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-integrity
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Verify the pinned upstream license and patch whitespace
+        if: steps.ci-evidence.outputs.action != 'reused'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
+            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
+          git show --check --format=oneline HEAD -- . \
+            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+      - name: Test CI completion signals without network access
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: python3 -B tests/test_ci_completion_signal.py
+      - name: Record successful repository integrity evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-integrity
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report repository integrity state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Repository integrity verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
+  verify-model-catalog:
+    needs: [plan-platforms, verify-platforms]
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.platforms_required == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Restore platform Cargo build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+      - name: Validate reusable model and Python suite evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-model-catalog
+          token: ${{ github.token }}
+      - name: Record model and Python suite execution attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-model-catalog
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Install Linux native build prerequisites
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Verify pinned model catalog input
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: |
+          gzip -dc snapshots/models-dev/upstream-api.json.gz > "$RUNNER_TEMP/models-dev-api.json"
+          cargo run --locked --example generate_model_catalog -- --check-upstream "$RUNNER_TEMP/models-dev-api.json"
+      - name: Check offline model catalog
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: cargo run --locked --example generate_model_catalog -- --check
+      - name: Test offline model-routing evaluation helpers
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Record successful model and Python suite evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-model-catalog
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report model and Python suite state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Model and Python verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
   verify-platforms:
     needs: plan-platforms
     if: >-
@@ -539,29 +674,6 @@ jobs:
       - name: Test Rust documentation examples
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
         run: cargo test --doc --locked
-      - name: Verify pinned model catalog input
-        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
-        run: |
-          gzip -dc snapshots/models-dev/upstream-api.json.gz > "$RUNNER_TEMP/models-dev-api.json"
-          cargo run --locked --example generate_model_catalog -- --check-upstream "$RUNNER_TEMP/models-dev-api.json"
-      - name: Check offline model catalog
-        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
-        run: cargo run --locked --example generate_model_catalog -- --check
-      - name: Test offline model-routing evaluation helpers
-        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
-      - name: Test CI completion signals without network access
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
-        run: python3 -B tests/test_ci_completion_signal.py
-      - name: Check patch whitespace
-        if: steps.ci-evidence.outputs.action != 'reused'
-        shell: bash
-        run: |
-          # Preserve the pinned upstream license text verbatim, including its original spacing.
-          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
-            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
-          git show --check --format=oneline HEAD -- . \
-            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
       - name: Record successful platform verification evidence
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -1157,7 +1269,7 @@ jobs:
     # Keep one exact required check identity on Draft and ready PRs.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, verify-platforms, verify-tui-release, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
+    needs: [plan-platforms, verify-platforms, verify-tui-release, verify-model-catalog, verify-integrity, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

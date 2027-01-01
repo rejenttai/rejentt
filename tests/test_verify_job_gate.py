@@ -36,6 +36,8 @@ class VerifyJobGateTests(unittest.TestCase):
         self.assertEqual(expected["plan-platforms"], "success")
         self.assertEqual(expected["verify-platforms"], "success")
         self.assertEqual(expected["verify-tui-release"], "success")
+        self.assertEqual(expected["verify-model-catalog"], "success")
+        self.assertEqual(expected["verify-integrity"], "success")
         self.assertEqual(expected["verify-windows-native-mxc"], "success")
         self.assertEqual(expected["verify-scoped-network-native"], "skipped")
         self.assertEqual(expected["qualify-managed-connect"], "skipped")
@@ -46,6 +48,8 @@ class VerifyJobGateTests(unittest.TestCase):
         self.assertEqual(expected["plan-platforms"], "success")
         self.assertEqual(expected["verify-platforms"], "skipped")
         self.assertEqual(expected["verify-tui-release"], "skipped")
+        self.assertEqual(expected["verify-model-catalog"], "skipped")
+        self.assertEqual(expected["verify-integrity"], "skipped")
         self.assertEqual(expected["verify-scoped-network-native"], "skipped")
         self.assertEqual(GATE.validate_needs(self.needs(expected), expected), [])
 
