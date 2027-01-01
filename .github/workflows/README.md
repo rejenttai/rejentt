@@ -44,6 +44,37 @@ The implementation reuses the relevant architecture patterns from OpenAI Codex w
 - [Rust CI change detection](https://github.com/openai/codex/blob/b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e/.github/workflows/rust-ci.yml) selects downstream checks from changed areas and aggregates relevant jobs.
 - [Full Rust CI](https://github.com/openai/codex/blob/b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e/.github/workflows/rust-ci-full.yml) retains broad platform and release coverage. Rejentt keeps its existing cache and parallel Cargo jobs because current measurements do not support adding a second compiler cache or shards.
 
+## Independent installation verification
+
+The Ubuntu local installation rehearsal retains its existing PR and manual
+triggers and its existing aggregate check name, `rehearse-local-install`.
+It separates candidate compilation from actual installation verification.
+The build job publishes an immutable same-run archive with the exact source
+revision, archive SHA-256, and OS/architecture/libc/toolchain fingerprint.
+The installation job downloads by the producer's artifact ID, verifies
+these inputs, restores the executable bundle, and executes the unchanged
+installation smoke script. It fetches locked Cargo sources on its own runner
+because the notice audit and standalone helper rebuild require them.
+The optional paired stock comparison remains on the build runner so the
+comparison is not split across different hosts. The aggregate rejects any
+missing, failed or skipped required child job.
+
+This is an initial independently retryable lane, not cross-commit reuse:
+a new PR head still requires the applicable existing checks. A failed
+installation job can be retried within the same workflow run without
+intentionally rebuilding the candidate, provided the producing artifact and
+its outputs remain available and compatible. Expired or mismatching inputs
+fail closed. Native hosted verification and a targeted rerun demonstration
+are required before claiming success or a measured saving.
+
+The intended next stage is automatic job-level impact selection on every
+PR and head update, with a single dependency registry, transitive impact
+closure, complete per-job input identities, trusted evidence provenance,
+and conservative fallback for unknown inputs. New jobs must register their
+inputs and prerequisites rather than requiring per-PR manual selection.
+This stage does not change current merge protection, license/security
+requirements or full-platform release qualification.
+
 ## Required delivery evidence
 
 The aggregate passes only when planning succeeds and every selected job succeeds. The exact PR head must also complete the existing required workflows and receive independent review under repository policy. Manual and post-merge runs are separate evidence and cannot replace a PR-head result. This PR remains subject to existing branch protection; it does not change repository permissions, policy, approvals, or merge state.
