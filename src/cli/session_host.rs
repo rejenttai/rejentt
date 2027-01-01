@@ -23,12 +23,6 @@ pub struct LocalReadWorkspace(Arc<WorkspaceRoot>);
 
 impl LocalReadWorkspace {
     pub fn capture(path: &Path) -> io::Result<Self> {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "local frontend tasks require a supported workspace backend",
-            ));
-        }
         Self::capture_session(path)
     }
 
@@ -2110,21 +2104,12 @@ mod tests {
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    fn native_chat_capture_preserves_descriptor_relative_read_boundary() {
+    fn native_chat_capture_preserves_workspace_identity() {
         let dir = crate::test_support::TempDir::with_prefix("rejentt-native-chat-capture-");
         let native = LocalReadWorkspace::capture_session(dir.path()).unwrap();
         let reference = capture_workspace_root_at(dir.path()).unwrap();
         assert_eq!(native.0.identity().unwrap(), reference.identity().unwrap());
         assert!(LocalReadWorkspace::capture_session(Path::new("relative-workspace")).is_err());
-        #[cfg(windows)]
-        assert_eq!(
-            LocalReadWorkspace::capture(dir.path())
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(
             LocalReadWorkspace::capture(dir.path())
                 .unwrap()
@@ -2138,7 +2123,7 @@ mod tests {
     #[test]
     #[cfg(all(
         feature = "interactive-host",
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     fn captured_native_chat_does_not_follow_workspace_path_replacement() {
         let parent =

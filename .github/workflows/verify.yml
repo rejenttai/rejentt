@@ -529,6 +529,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --features interactive-host --lib frontend::scripted_preview::tests
+          cargo test --locked --features interactive-host --lib cli::session_host::tests::native_chat_capture_preserves_workspace_identity -- --exact
+          cargo test --locked --features interactive-host --lib cli::session_host::tests::captured_native_chat_does_not_follow_workspace_path_replacement -- --exact
           cargo test --locked --features interactive-host --test frontend_host -- --show-output
       - name: Verify the shared runtime in the no-video OpenTUI companion
         id: linux_tui_runtime
@@ -686,7 +688,7 @@ jobs:
             throw 'No Windows bundle selected.'
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
+      - name: Verify installed OpenTUI Windows x64 MSRV chat and console restoration
         id: windows_tui_preview
         if: runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true'
         timeout-minutes: 50

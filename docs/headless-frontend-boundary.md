@@ -180,6 +180,6 @@ approval gate. The native chat does not install a registry, synthesize an
 extension response, or grant a missing tool merely to demonstrate the UI.
 Interleaved presentation can distinguish concurrent invocations; it does not
 change the admitted turn's dispatch scheduling. The retained interactive host
-also preserves existing platform limits: a Windows configuration without a
-supported native workspace capability remains unsupported rather than falling
-back to a different authority.
+also preserves existing platform limits: Windows captures a native workspace
+identity for retained chat, while unavailable file mutations and sandbox
+capabilities still return their existing typed errors.

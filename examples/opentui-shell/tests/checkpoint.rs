@@ -19,29 +19,21 @@ fn tui_help_is_available_without_taking_over_a_terminal() {
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("rejentt-tui --take-terminal"));
     assert!(text.contains("rejentt-tui --version"));
+    assert!(text.contains("--inspect-checkpoint FILE"));
+    assert!(text.contains("REJENTT_TUI_REDUCED_MOTION=1"));
+    assert!(text.contains("hide the local working dot"));
+    assert!(text.contains("keeping the task status visible"));
     assert!(text.contains("does not connect a model"));
     assert!(!text.contains('\x1b'));
 
-    let offers_read_only_modes = cfg!(any(target_os = "linux", target_os = "macos"));
-    for option in [
-        "--view-events-fd FD",
-        "--follow-events-fd FD",
-        "--inspect-checkpoint FILE",
-    ] {
-        assert_eq!(text.contains(option), offers_read_only_modes, "{option}");
+    let offers_event_views = cfg!(any(target_os = "linux", target_os = "macos"));
+    for option in ["--view-events-fd FD", "--follow-events-fd FD"] {
+        assert_eq!(text.contains(option), offers_event_views, "{option}");
     }
     assert_eq!(
         text.contains("--read-local WORKSPACE"),
-        offers_read_only_modes
+        offers_event_views
     );
-    assert_eq!(
-        text.contains("REJENTT_TUI_REDUCED_MOTION=1"),
-        offers_read_only_modes
-    );
-    if offers_read_only_modes {
-        assert!(text.contains("hide the local working dot"));
-        assert!(text.contains("keeping the task status visible"));
-    }
     let short = invoke(&["-h"]);
     assert!(short.status.success());
     assert!(short.stderr.is_empty());

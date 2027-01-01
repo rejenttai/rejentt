@@ -592,16 +592,19 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 "  rejentt-tui --version\n",
                 "  rejentt-tui --take-terminal"
             ));
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             println!(concat!(
                 "  rejentt-tui --take-terminal --chat WORKSPACE\n",
                 "  rejentt-tui --take-terminal --pick-model\n",
+                "  rejentt-tui --inspect-checkpoint FILE\n",
+                "\nSet REJENTT_TUI_REDUCED_MOTION=1 to hide the local working dot ",
+                "while keeping the task status visible."
+            ));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            println!(concat!(
                 "  rejentt-tui --take-terminal --read-local WORKSPACE\n",
                 "  rejentt-tui --take-terminal --view-events-fd FD [--recover-incomplete-tail]\n",
                 "  rejentt-tui --take-terminal --follow-events-fd FD [--ready-fd FD]\n",
-                "  rejentt-tui --inspect-checkpoint FILE\n\n",
-                "Set REJENTT_TUI_REDUCED_MOTION=1 to hide the local working dot ",
-                "while keeping the task status visible."
             ));
             println!("Without a mode, --take-terminal opens a scripted preview that does not connect a model.");
             return Ok(());
@@ -634,45 +637,22 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     #[cfg(all(feature = "runtime-host", windows))]
-    match args.as_slice() {
-        [flag] if flag == "--take-terminal" => {
-            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "OpenTUI shell requires an interactive terminal",
-                )
-                .into());
+    if args.first().is_some_and(|arg| arg == "--take-terminal") {
+        let unavailable = match args.get(1).and_then(|mode| mode.to_str()) {
+            Some("--read-local") => Some(
+                "local read is available only on Linux and macOS; use rejentt-tui --take-terminal in a standalone terminal for the scripted preview (no model or workspace access)",
+            ),
+            Some("--view-events-fd") => {
+                Some("event capture view is available only on Linux and macOS")
             }
-            return windows_preview::run();
+            Some("--follow-events-fd") => {
+                Some("live event view is available only on Linux and macOS")
+            }
+            _ => None,
+        };
+        if let Some(message) = unavailable {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, message).into());
         }
-        [flag] if flag == "--runtime-chat" => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "interactive chat is not available on this platform",
-            )
-            .into());
-        }
-        [flag, mode, ..] if flag == "--take-terminal" => {
-            let reason = if mode == "--read-local" {
-                "local read is available only on Linux and macOS"
-            } else if mode == "--view-events-fd" {
-                "event capture view is available only on Linux and macOS"
-            } else if mode == "--follow-events-fd" {
-                "live event view is available only on Linux and macOS"
-            } else if mode == "--chat" || mode == "--pick-model" {
-                "interactive workspace operations are unavailable on this platform"
-            } else {
-                "unknown TUI option; see rejentt-tui --help"
-            };
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "{reason}; use rejentt-tui --take-terminal in a standalone terminal for a scripted preview (no model or workspace access)"
-                ),
-            )
-            .into());
-        }
-        _ => {}
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
@@ -683,25 +663,37 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(all(
         feature = "runtime-host",
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     if args.first().is_some_and(|arg| arg == "--take-terminal") {
         if args.len() == 1 {
+            #[cfg(windows)]
+            return windows_preview::run();
+            #[cfg(not(windows))]
             return companion_modes::preview();
         }
         if args.len() == 2 && args[1] == "--pick-model" {
+            #[cfg(windows)]
+            return open_shell(std::env::current_dir()?, true, true);
+            #[cfg(not(windows))]
             return companion_modes::pick_model();
         }
         if let [_, mode, workspace] = args.as_slice() {
             if mode == "--chat" {
-                return open_shell(std::path::PathBuf::from(workspace), true);
+                return open_shell(std::path::PathBuf::from(workspace), true, false);
             }
         }
         if let [_, mode, workspace] = args.as_slice() {
             if mode == "--read-local" {
+                #[cfg(windows)]
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "local read requires descriptor-relative workspace tools").into());
+                #[cfg(not(windows))]
                 return local_read_view::run(std::path::Path::new(workspace));
             }
         }
+        #[cfg(windows)]
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows TUI mode").into());
+        #[cfg(not(windows))]
         return event_viewer::run(&args);
     }
     let runtime_requested = match args.as_slice() {
@@ -715,13 +707,16 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .into())
         }
     };
-    open_shell(std::env::current_dir()?, runtime_requested)
+    open_shell(std::env::current_dir()?, runtime_requested, false)
 }
 
 fn open_shell(
     workspace: PathBuf,
     runtime_requested: bool,
+    initial_model_picker: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(all(windows, feature = "runtime-host")))]
+    let _ = initial_model_picker;
     #[cfg(not(feature = "runtime-host"))]
     if runtime_requested {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "build with runtime-host").into());
@@ -732,11 +727,26 @@ fn open_shell(
     } else {
         None
     };
+    #[cfg(all(windows, feature = "runtime-host"))]
+    let console = windows_console::Console::open()?;
+    #[cfg(all(windows, feature = "runtime-host"))]
+    let policy = crate::appearance::ColorPolicy::detect();
+    #[cfg(all(windows, feature = "runtime-host"))]
+    let (app, link) = console.app(policy.options())?;
+    #[cfg(all(windows, feature = "runtime-host"))]
+    policy.apply(&app)?;
+    #[cfg(not(all(windows, feature = "runtime-host")))]
     let app = crate::appearance::ColorPolicy::open()?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]
     let chat = host.map(|host| runtime_chat::Chat::install(&app, shell.clone(), host));
+    #[cfg(all(windows, feature = "runtime-host"))]
+    if initial_model_picker {
+        if let Some(chat) = &chat {
+            chat.borrow_mut().open_model_picker(&app);
+        }
+    }
     #[cfg(feature = "runtime-host")]
     let resize_chat = chat.clone();
     app.on_resize(move |_cx, cols, rows| {
@@ -746,6 +756,9 @@ fn open_shell(
             chat.borrow().resize_menu(_cx.app(), cols, rows);
         }
     });
+    #[cfg(all(windows, feature = "runtime-host"))]
+    let result = console.run(app, link);
+    #[cfg(not(all(windows, feature = "runtime-host")))]
     let result = app.run();
     #[cfg(feature = "runtime-host")]
     if let Some(chat) = chat {

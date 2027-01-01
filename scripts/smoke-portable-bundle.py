@@ -243,7 +243,7 @@ def main():
     parser.add_argument("--opentui-notices", type=Path,
                         help="native OpenTUI notice directory from the pinned build")
     parser.add_argument("--windows-opentui-preview", action="store_true",
-                        help="run installed OpenTUI preview in native ConPTY")
+                        help="run installed OpenTUI preview and chat in native ConPTY")
     parser.add_argument("--windows-keyboard-probe", type=Path,
                         help="run the verified Win32 input decoder regression in ConPTY")
     args = parser.parse_args()
@@ -385,16 +385,20 @@ def main():
         if args.check_workspace_unavailable:
             check_workspace_unavailable(cli, work)
         if args.windows_opentui_preview:
-            for option in (("--runtime-chat",), ("--take-terminal", "--chat", str(work)),
-                           ("--take-terminal", "--read-local", str(work))):
+            for option, expected in (
+                (("--runtime-chat",), "interactive terminal"),
+                (("--take-terminal", "--chat", str(work)), "interactive terminal"),
+                (("--take-terminal", "--read-local", str(work)),
+                 "local read is available only on Linux and macOS"),
+            ):
                 result = subprocess.run(
                     [str(tui), *option], cwd=work, stdin=subprocess.DEVNULL,
                     capture_output=True, timeout=10, check=False, text=True,
                 )
-                if result.returncode == 0 or result.stdout or "Unsupported" not in result.stderr:
-                    raise RuntimeError(f"installed Windows companion did not deny {option[0]}")
+                if result.returncode == 0 or result.stdout or expected not in result.stderr:
+                    raise RuntimeError(f"installed Windows companion returned an unexpected diagnostic for {option[0]}")
             command = [sys.executable, str(ROOT / "scripts/smoke-tui-conpty.py"), str(tui),
-                       "--opentui-preview"]
+                       "--opentui-preview", "--cli", str(cli)]
             if args.windows_keyboard_probe:
                 command.extend(("--keyboard-probe", str(args.windows_keyboard_probe.resolve(strict=True))))
             subprocess.run(command, cwd=work, check=True, timeout=150)
