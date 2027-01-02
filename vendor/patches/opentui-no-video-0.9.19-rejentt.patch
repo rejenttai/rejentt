@@ -162,18 +162,15 @@ diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/widget/editor.rs 
      /// Replaces the text without undo history, then moves the cursor to the end.
      pub fn set_text(&self, text: &str) {
          // The replacement removes all current text.
-@@ -944,7 +954,13 @@
+@@ -944,7 +954,11 @@
          if let Some(action) = action {
              self.tracked(|| self.run(cx, action));
          } else if let Some(character) = key.text() {
--            self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
 +            let reanchor = !character.is_ascii() && self.cursor_at_buffer_end();
-+            self.tracked(|| {
-+                self.insert(character.encode_utf8(&mut [0u8; 4]));
-+                if reanchor && self.epoch() != before {
-+                    self.goto_buffer_end();
-+                }
-+            });
+             self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
++            if reanchor && self.epoch() != before {
++                self.goto_buffer_end();
++            }
          } else {
              return false;
          }

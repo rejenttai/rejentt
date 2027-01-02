@@ -955,12 +955,10 @@ impl Behavior for EditorCore {
             self.tracked(|| self.run(cx, action));
         } else if let Some(character) = key.text() {
             let reanchor = !character.is_ascii() && self.cursor_at_buffer_end();
-            self.tracked(|| {
-                self.insert(character.encode_utf8(&mut [0u8; 4]));
-                if reanchor && self.epoch() != before {
-                    self.goto_buffer_end();
-                }
-            });
+            self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
+            if reanchor && self.epoch() != before {
+                self.goto_buffer_end();
+            }
         } else {
             return false;
         }
