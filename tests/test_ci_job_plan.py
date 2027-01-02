@@ -236,7 +236,10 @@ class WorkflowRegistryTests(unittest.TestCase):
         )
         self.assertEqual(jobs["msrv"]["depends_on"], ["msrv-suites"])
         self.assertEqual(jobs["msrv"]["check_name"], "msrv")
+        self.assertEqual(jobs["msrv-suites"]["runner"], "ubuntu-24.04")
+        self.assertEqual(jobs["msrv"]["runner"], "ubuntu-24.04")
         workflow = (ROOT / ".github/workflows/msrv.yml").read_text()
+        self.assertEqual(workflow.count("runs-on: ubuntu-24.04"), 2)
         for suite in ("all-targets", "app-server", "opentui", "sandbox", "docs"):
             self.assertIn(f"matrix.suite == '{suite}'", workflow)
         self.assertIn("needs: [msrv-suites]", workflow)

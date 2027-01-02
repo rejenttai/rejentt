@@ -699,7 +699,7 @@
           ],
           "depends_on": [],
           "inputs_from": [],
-          "runner": "ubuntu-latest",
+          "runner": "ubuntu-24.04",
           "toolchain": "rust-1.94.1",
           "check_name": "MSRV suite ({matrix.suite})",
           "matrix_lanes": [
@@ -796,7 +796,7 @@
             "msrv-suites"
           ],
           "inputs_from": [],
-          "runner": "ubuntu-latest",
+          "runner": "ubuntu-24.04",
           "toolchain": "python3+bash",
           "check_name": "msrv"
         }
