@@ -146,6 +146,63 @@ class WorkflowRegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must trigger on PRs and pushes"):
                 PLAN.load_registry(root)
 
+    def test_registered_runner_contract_matches_fixed_and_matrix_workflow_runners(self):
+        PLAN.load_registry(ROOT)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/coverage.yml"
+            workflow.write_text(
+                workflow.read_text(encoding="utf-8").replace(
+                    "runs-on: ubuntu-latest", "runs-on: ubuntu-24.04", 1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "workflow runner disagrees with registry"):
+                PLAN.load_registry(root)
+
+            shutil.rmtree(root / ".github")
+            shutil.copytree(ROOT / ".github", root / ".github")
+            registry_path = root / ".github/ci-workflows.json"
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            registry["workflows"]["verify.yml"]["jobs"]["verify-platform-native"]["runner"] = (
+                "matrix:ubuntu-22.04,windows-latest"
+            )
+            registry_path.write_text(json.dumps(registry), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid matrix runner registration"):
+                PLAN.load_registry(root)
+
+    def test_registered_matrix_lanes_match_static_and_dynamic_workflow_matrices(self):
+        PLAN.load_registry(ROOT)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/msrv.yml"
+            workflow.write_text(
+                workflow.read_text(encoding="utf-8").replace(
+                    "suite: [all-targets, app-server, opentui, sandbox, docs]",
+                    "suite: [all-targets, app-server, opentui, sandbox, docs, future]",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "workflow matrix lanes disagree with registry"):
+                PLAN.load_registry(root)
+
+            shutil.rmtree(root / ".github")
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/verify.yml"
+            workflow.write_text(
+                workflow.read_text(encoding="utf-8").replace(
+                    "fromJSON(needs.plan-platforms.outputs.platform_tests_matrix)",
+                    "fromJSON(needs.plan-platforms.outputs.matrix)",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "dynamic workflow matrix disagrees with registry"):
+                PLAN.load_registry(root)
+
     def test_verify_registration_requires_aggregate_and_reusable_evidence_coverage(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

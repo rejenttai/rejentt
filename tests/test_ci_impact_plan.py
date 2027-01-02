@@ -633,6 +633,24 @@ class PathPlanTests(unittest.TestCase):
         )
         self.assertEqual(resumed_macos["unverified_platforms"], [])
 
+    def test_shared_ci_planner_and_gate_sources_are_classified_as_ci(self):
+        paths = (
+            "scripts/plan-draft-ci.py",
+            "scripts/ci_job_plan.py",
+            "scripts/ci_evidence.py",
+            "scripts/check_verify_gate.py",
+            "scripts/check_ci_aggregate.py",
+            "scripts/check-ci-step-selection.py",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                plan = PLANNER.classify_paths([path])
+                self.assertEqual(plan["components"], ["ci"])
+                self.assertFalse(plan["fallback"])
+                self.assertEqual(plan["scope"], "full")
+                self.assertTrue(plan["native_mxc"])
+                self.assertTrue(plan["run_release"])
+
     def test_security_sensitive_changes_keep_native_and_release_qualification(self):
         policy = PLANNER.classify_paths(["src/tools/permission_policy.rs"])
         workflow = PLANNER.classify_paths([".github/workflows/verify.yml"])

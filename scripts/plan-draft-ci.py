@@ -156,6 +156,10 @@ def _component(path: str) -> tuple[str, str | None] | None:
     if path in {
         "scripts/plan-draft-ci.py",
         "scripts/check-ci-step-selection.py",
+        "scripts/ci_job_plan.py",
+        "scripts/ci_evidence.py",
+        "scripts/check_verify_gate.py",
+        "scripts/check_ci_aggregate.py",
         "tests/test_ci_impact_plan.py",
         "tests/test_verify_platform_plan.py",
         "tests/test_ci_completion_signal.py",

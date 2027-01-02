@@ -80,6 +80,7 @@
           "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
           "toolchain": "rust-stable+python3.12",
           "check_name": "verify-platforms ({matrix.os}, {matrix.run_catalog})",
+          "matrix_output": "matrix",
           "matrix_lanes": [
             {
               "os": "ubuntu-22.04",
@@ -172,6 +173,7 @@
           "runner": "matrix:ubuntu-22.04,macos-15",
           "toolchain": "rust-stable+python3.12",
           "check_name": "verify-platform-tests ({matrix.os})",
+          "matrix_output": "platform_tests_matrix",
           "matrix_lanes": [
             {
               "os": "ubuntu-22.04",
@@ -241,6 +243,7 @@
           "runner": "matrix:ubuntu-22.04,macos-15,windows-latest",
           "toolchain": "rust-stable+python3.12+app-server-websocket",
           "check_name": "verify-app-server ({matrix.os})",
+          "matrix_output": "app_server_matrix",
           "matrix_lanes": [
             {
               "os": "ubuntu-22.04",
@@ -327,6 +330,7 @@
           "toolchain": "rust-stable+python3.12+native-host",
           "check_name": "verify-platform-native ({matrix.os})",
           "reusable": false,
+          "matrix_output": "native_platform_matrix",
           "matrix_lanes": [
             {
               "os": "ubuntu-22.04"
@@ -617,6 +621,7 @@
           "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
           "toolchain": "rust-stable+python3.12",
           "check_name": "verify-tui-release ({matrix.os}, {matrix.run_catalog})",
+          "matrix_output": "matrix",
           "matrix_lanes": [
             {
               "os": "ubuntu-22.04",

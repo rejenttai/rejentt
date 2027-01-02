@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+from itertools import product
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -18,7 +19,7 @@ JOB_ENTRY_KEYS = {
 }
 OPTIONAL_JOB_ENTRY_KEYS = {
     "exclude_inputs", "manual_input", "max_age_hours", "matrix_lanes",
-    "matrix_lane_inputs", "reusable",
+    "matrix_lane_inputs", "matrix_output", "reusable",
 }
 
 
@@ -96,6 +97,122 @@ def _workflow_job_needs(path: Path, job_id: str) -> set[str]:
     if not in_job:
         raise ValueError(f"job dependency block is unreadable: {Path(path).name}::{job_id}")
     return found or set()
+
+
+def _workflow_job_runner(path: Path, job_id: str) -> str:
+    """Read one scalar runner expression; reject ambiguous runner declarations."""
+    in_job = False
+    found = None
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line == f"  {job_id}:":
+            in_job = True
+            continue
+        if in_job and line.startswith("  ") and not line.startswith("    "):
+            break
+        if not in_job:
+            continue
+        match = re.fullmatch(r"    runs-on:\s*(.*?)\s*", line)
+        if match:
+            if found is not None or not match.group(1):
+                raise ValueError(f"duplicate or empty runner in {Path(path).name}::{job_id}")
+            found = match.group(1)
+    if not in_job or found is None:
+        raise ValueError(f"job runner declaration is unreadable: {Path(path).name}::{job_id}")
+    return found
+
+
+def _workflow_job_matrix(path: Path, job_id: str):
+    """Read a supported static matrix or one dynamic matrix expression."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    start = next((index for index, line in enumerate(lines) if line == f"  {job_id}:"), None)
+    if start is None:
+        raise ValueError(f"job matrix declaration is unreadable: {Path(path).name}::{job_id}")
+    end = next((
+        index for index in range(start + 1, len(lines))
+        if lines[index].startswith("  ") and not lines[index].startswith("    ")
+    ), len(lines))
+    strategy = next((
+        index for index in range(start + 1, end) if lines[index] == "    strategy:"
+    ), None)
+    if strategy is None:
+        return None
+    strategy_end = next((
+        index for index in range(strategy + 1, end)
+        if lines[index].startswith("    ") and not lines[index].startswith("      ")
+    ), end)
+    matrix_index = next((
+        index for index in range(strategy + 1, strategy_end)
+        if re.fullmatch(r"      matrix:\s*.*", lines[index])
+    ), None)
+    if matrix_index is None:
+        return None
+    expression = lines[matrix_index].removeprefix("      matrix:").strip()
+    if expression:
+        return {"kind": "dynamic", "expression": expression}
+    axes = {}
+    for line in lines[matrix_index + 1:strategy_end]:
+        if not line.startswith("        "):
+            if line.strip() and not line.lstrip().startswith("#"):
+                raise ValueError(f"unsupported matrix syntax in {Path(path).name}::{job_id}")
+            continue
+        match = re.fullmatch(r"        ([A-Za-z0-9_-]+):\s*\[([^]]*)\]\s*", line)
+        if not match:
+            raise ValueError(f"unsupported matrix syntax in {Path(path).name}::{job_id}")
+        values = []
+        for raw in match.group(2).split(","):
+            value = raw.strip()
+            if not value:
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            elif value not in {"true", "false"} and not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+                raise ValueError(f"unsupported matrix value in {Path(path).name}::{job_id}")
+            elif value in {"true", "false"}:
+                value = value == "true"
+            values.append(value)
+        if not values or match.group(1) in axes:
+            raise ValueError(f"empty or duplicate matrix axis in {Path(path).name}::{job_id}")
+        axes[match.group(1)] = values
+    if not axes:
+        raise ValueError(f"empty matrix in {Path(path).name}::{job_id}")
+    return {"kind": "static", "axes": axes}
+
+
+def _validate_matrix_contract(path: Path, workflow_name: str, job_id: str, spec: dict) -> None:
+    full_id = f"{workflow_name}::{job_id}"
+    actual = _workflow_job_matrix(path, job_id)
+    lanes = spec.get("matrix_lanes")
+    matrix_output = spec.get("matrix_output")
+    if lanes is None:
+        if actual is not None:
+            raise ValueError(f"workflow matrix lanes are not registered for {full_id}")
+        if matrix_output is not None:
+            raise ValueError(f"matrix output requires registered lanes for {full_id}")
+        return
+    if actual is None:
+        raise ValueError(f"registered matrix lanes have no workflow matrix for {full_id}")
+    if actual["kind"] == "dynamic":
+        if not isinstance(matrix_output, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", matrix_output):
+            raise ValueError(f"dynamic matrix output is not registered for {full_id}")
+        expected = f"${{{{ fromJSON(needs.plan-platforms.outputs.{matrix_output}) }}}}"
+        if actual["expression"] != expected:
+            raise ValueError(f"dynamic workflow matrix disagrees with registry for {full_id}")
+        return
+    if matrix_output is not None:
+        raise ValueError(f"static matrix may not declare a dynamic output for {full_id}")
+    axes = actual["axes"]
+    fields = set(axes)
+    if any(not isinstance(lane, dict) or set(lane) != fields for lane in lanes):
+        raise ValueError(f"workflow matrix fields disagree with registry for {full_id}")
+    actual_lanes = {
+        tuple(sorted(zip(axes, values)))
+        for values in product(*axes.values())
+    }
+    registered_lanes = {
+        tuple(sorted(lane.items())) for lane in lanes
+    }
+    if actual_lanes != registered_lanes:
+        raise ValueError(f"workflow matrix lanes disagree with registry for {full_id}")
 
 
 def _workflow_evidence_job_ids(path: Path) -> set[str]:
@@ -320,6 +437,25 @@ def load_registry(repo_root: Path) -> dict:
                         if (not isinstance(patterns, list)
                                 or any(not _safe_input_glob(pattern) for pattern in patterns)):
                             raise ValueError(f"invalid {field} inputs for {full_id}[{key}]")
+            if "matrix_output" in spec and not isinstance(spec["matrix_output"], str):
+                raise ValueError(f"invalid dynamic matrix output for {full_id}")
+            _validate_matrix_contract(workflow_directory / workflow_name, workflow_name, job_id, spec)
+            actual_runner = _workflow_job_runner(workflow_directory / workflow_name, job_id)
+            registered_runner = spec["runner"]
+            if registered_runner.startswith("matrix:"):
+                expected_runners = registered_runner.removeprefix("matrix:").split(",")
+                lanes = spec.get("matrix_lanes")
+                lane_runners = [lane.get("os") for lane in lanes or []]
+                if (actual_runner != "${{ matrix.os }}"
+                        or any(not isinstance(value, str) or not value for value in expected_runners)
+                        or len(expected_runners) != len(set(expected_runners))
+                        or set(lane_runners) != set(expected_runners)):
+                    raise ValueError(f"invalid matrix runner registration for {full_id}")
+            elif actual_runner != registered_runner:
+                raise ValueError(
+                    f"workflow runner disagrees with registry for {full_id}: "
+                    f"workflow={actual_runner!r}, registry={registered_runner!r}"
+                )
     _validate_dependency_graph(workflows)
     for workflow_name, workflow in workflows.items():
         gate_job = workflow.get("gate_job")
