@@ -521,8 +521,6 @@
             "src/tools/workspace_safety/platform/windows*"
           ],
           "inputs": [
-            "src/tools/process/**",
-            "src/tools/permission_policy/**",
             "crates/rejentt-sandbox/**",
             "tests/native_explicit_proxy_fixture.rs",
             "scripts/verify-external-sandbox-outer-boundary.sh",
@@ -537,7 +535,20 @@
             "**/Cargo.lock",
             "**/build.rs",
             "snapshots/models-dev/api.json",
-            "snapshots/models-dev/metadata.json"
+            "snapshots/models-dev/metadata.json",
+            "src/core/**",
+            "src/harness/**",
+            "src/task_lifecycle.rs",
+            "src/owner_config.rs",
+            "src/tools.rs",
+            "src/agent_loop.rs",
+            "src/contracts/**",
+            "src/contracts.rs",
+            ".cargo/**",
+            "rust-toolchain.toml",
+            "crates/rejentt-bwrap/**",
+            "scripts/verify-native-test.sh",
+            "src/tools/**"
           ],
           "depends_on": [
             "plan-platforms"
@@ -569,8 +580,6 @@
             "src/cli/**",
             "src/main.rs",
             "src/cli.rs",
-            "src/tools/process/**",
-            "src/tools/workspace_safety/**",
             "src/bin/rejentt-sandbox-runner.rs",
             "src/bin/rejentt-app-server/**",
             "src/app_server/**",
@@ -593,7 +602,19 @@
             "**/Cargo.lock",
             "**/build.rs",
             "snapshots/models-dev/api.json",
-            "snapshots/models-dev/metadata.json"
+            "snapshots/models-dev/metadata.json",
+            "src/core/**",
+            "src/harness/**",
+            "src/task_lifecycle.rs",
+            "src/owner_config.rs",
+            "src/tools.rs",
+            "src/agent_loop.rs",
+            "src/contracts/**",
+            "src/contracts.rs",
+            ".cargo/**",
+            "rust-toolchain.toml",
+            "crates/rejentt-bwrap/**",
+            "src/tools/**"
           ],
           "depends_on": [
             "plan-platforms"
@@ -725,7 +746,10 @@
             "**/build.rs",
             "docs/third-party-licenses.md",
             "snapshots/models-dev/api.json",
-            "snapshots/models-dev/metadata.json"
+            "snapshots/models-dev/metadata.json",
+            "LICENSE",
+            "NOTICE",
+            "snapshots/models-dev/LICENSE"
           ],
           "depends_on": [
             "plan-platforms",
@@ -931,7 +955,8 @@
             "**/build.rs",
             "vendor/**",
             "snapshots/models-dev/api.json",
-            "snapshots/models-dev/metadata.json"
+            "snapshots/models-dev/metadata.json",
+            "scripts/check-ci-step-selection.py"
           ],
           "depends_on": [
             "plan-platforms",
@@ -1157,18 +1182,17 @@
                 "tests/*.rs",
                 "tests/**/*.rs",
                 "snapshots/models-dev/api.json",
-                "snapshots/models-dev/metadata.json"
+                "snapshots/models-dev/metadata.json",
+                "tests/**",
+                "examples/*.rs"
               ],
               "exclude": [
                 "src/bin/rejentt-app-server/**",
                 "src/app_server/**",
-                "src/frontend/**",
-                "src/frontend.rs",
                 "src/cli/tui_*",
                 "tests/app_server*.rs",
                 "tests/app_server_support/**",
                 "tests/frontend_host.rs",
-                "tests/headless_frontend.rs",
                 "examples/app_server_probe.rs",
                 "examples/app_server_probe/**",
                 "examples/opentui-shell/**"
@@ -1209,7 +1233,14 @@
                 "vendor/**",
                 "**/Cargo.toml",
                 "**/Cargo.lock",
-                "**/build.rs"
+                "**/build.rs",
+                "LICENSE",
+                "scripts/build-opentui-bundle.sh",
+                "scripts/qualify-opentui-no-video.py",
+                "scripts/smoke-opentui-entrypoint.py",
+                "scripts/smoke-tui-pty.py",
+                "scripts/opentui_notices.py",
+                "scripts/opentui_elf_link_evidence.py"
               ]
             },
             "suite=sandbox": {
@@ -1438,7 +1469,13 @@
             "**/build.rs",
             "docs/third-party-licenses.md",
             "snapshots/models-dev/api.json",
-            "snapshots/models-dev/metadata.json"
+            "snapshots/models-dev/metadata.json",
+            "scripts/qualify-opentui-no-video.py",
+            "scripts/opentui_notices.py",
+            "scripts/benchmark-opentui-bundle.py",
+            "scripts/compare-cargo-inventory.py",
+            "scripts/tests/test_bundle_comparison.py",
+            "rust-toolchain.toml"
           ],
           "depends_on": [],
           "inputs_from": [],
@@ -1465,7 +1502,21 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "LICENSE",
+            "NOTICE",
+            "snapshots/models-dev/LICENSE",
+            "snapshots/models-dev/metadata.json",
+            "scripts/check-linux-bundle-target.py",
+            "scripts/bundle-rust-notices.py",
+            "scripts/prepare-bubblewrap-source.py",
+            "scripts/release_checksums.py",
+            "scripts/verify_clean_task_state.py",
+            "scripts/smoke-opentui-entrypoint.py",
+            "scripts/smoke-tui-pty.py",
+            "scripts/smoke-installed-prefix.py",
+            "scripts/smoke-installed-native-sandbox.py",
+            "scripts/package-footprint.py"
           ],
           "depends_on": [
             "build-install-candidate"
@@ -1514,7 +1565,24 @@
             "Cargo.toml",
             "Cargo.lock",
             "snapshots/models-dev/api.json",
-            "snapshots/models-dev/metadata.json"
+            "snapshots/models-dev/metadata.json",
+            "src/**",
+            "crates/**",
+            "vendor/**",
+            "LICENSE",
+            "NOTICE",
+            "snapshots/models-dev/LICENSE",
+            "scripts/qualify-opentui-no-video.py",
+            "scripts/smoke-linux-binary-bundle.sh",
+            "scripts/smoke-portable-bundle.py",
+            "scripts/smoke-opentui-entrypoint.py",
+            "scripts/smoke-installed-native-sandbox.py",
+            "scripts/opentui_notices.py",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            ".cargo/**",
+            "rust-toolchain.toml"
           ],
           "depends_on": [],
           "inputs_from": [],

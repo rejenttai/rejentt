@@ -666,6 +666,65 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertIn("verify.yml::verify-app-server[os=macos-15,run_catalog=false]",
                       result["affected_jobs"])
 
+    def test_transitive_qualification_inputs_cannot_reuse_stale_evidence(self):
+        critical_inputs = {
+            "scripts/verify-native-test.sh": [
+                "verify.yml::verify-scoped-network-native",
+            ],
+            "scripts/check-ci-step-selection.py": [
+                "verify.yml::verify-tui-contract[os=ubuntu-22.04,run_catalog=true]",
+                "verify.yml::verify-tui-contract[os=windows-latest,run_catalog=false]",
+            ],
+            "src/harness/execution.rs": [
+                "verify.yml::verify-scoped-network-native",
+                "verify.yml::verify-windows-native-mxc",
+            ],
+            "src/tools/permission_policy.rs": [
+                "verify.yml::verify-scoped-network-native",
+                "verify.yml::verify-windows-native-mxc",
+            ],
+            "src/tools/workspace_safety.rs": [
+                "verify.yml::verify-scoped-network-native",
+                "verify.yml::verify-windows-native-mxc",
+            ],
+            "src/tools/adaptive_resources.rs": [
+                "verify.yml::verify-scoped-network-native",
+                "verify.yml::verify-windows-native-mxc",
+            ],
+            "src/tools/capability_policy.rs": [
+                "verify.yml::verify-scoped-network-native",
+                "verify.yml::verify-windows-native-mxc",
+            ],
+            "scripts/qualify-opentui-no-video.py": [
+                "ubuntu-local-install.yml::build-install-candidate",
+                "msrv.yml::msrv-suites[suite=opentui]",
+            ],
+            "scripts/benchmark-opentui-bundle.py": [
+                "ubuntu-local-install.yml::build-install-candidate",
+            ],
+            "scripts/smoke-installed-prefix.py": [
+                "ubuntu-local-install.yml::test-install-candidate",
+            ],
+            "src/frontend.rs": ["msrv.yml::msrv-suites[suite=all-targets]"],
+            "tests/headless_frontend.rs": ["msrv.yml::msrv-suites[suite=all-targets]"],
+            "tests/fixtures/cli/setup-status-manual.json": [
+                "msrv.yml::msrv-suites[suite=all-targets]",
+            ],
+            "examples/headless_task_view.rs": [
+                "msrv.yml::msrv-suites[suite=all-targets]",
+            ],
+            "LICENSE": [
+                "ubuntu-local-install.yml::test-install-candidate",
+                "verify.yml::verify-release-package[os=macos-15,run_catalog=false]",
+            ],
+        }
+        for path, owners in critical_inputs.items():
+            planned = self.plan_after_changed_inputs([path])
+            for owner in owners:
+                with self.subTest(path=path, job=owner):
+                    self.assertIn(owner, planned["affected_jobs"])
+                    self.assertEqual(planned["jobs"][owner]["state"], "execute")
+
     def test_platform_native_matrix_selects_only_the_affected_host(self):
         result = self.plan_after_changed_inputs(["src/tools/process/host/windows.rs"])
         windows = "verify.yml::verify-platform-native[os=windows-latest]"

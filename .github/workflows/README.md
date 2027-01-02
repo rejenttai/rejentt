@@ -140,15 +140,12 @@ Server checks; model/Python; integrity; TUI runtime; release/package; and
 native host suites. Immutable candidate archives now separate the installation and release build/test paths. The release producer can reuse a prior successful archive without copying it again, and the consumer binds its own evidence to that exact artifact ID and checksum. Native resource qualification remains a separately authorized fresh build; host-coupled lifecycle and cleanup assertions remain in one retry unit. GitHub Cargo cache objects are acceleration hints, not authoritative build evidence. A mismatched producer/consumer environment fails closed and requires a compatible producer attempt. Hosted transfer overhead, targeted retry, debug bundle decomposition and post-fix cross-commit behavior still require qualification; no unsupported performance claim is made. The PR stays Draft until applicable requirements and independent review are complete.
 
 Draft and ready PRs use the same exact change-impact plan and stable required
-check identities. MSRV, Coverage, CodeQL and installation run automatically
-when their inputs change; Audit is considered on every PR, and its suites
-execute, reuse evidence or remain unaffected according to their registered
-inputs. Missing revisions or unknown inputs select the conservative full plan.
+check identities. MSRV, Coverage, CodeQL, installation and Audit admit their ordinary verification lanes on PR events and validate compatible evidence before deciding whether execution is necessary. Existing explicitly admitted comparison runs require fresh qualification. Missing revisions or unknown inputs select the conservative full plan.
 Moving a PR to Ready for Review and changing its base or head recomputes the
 exact diff. Release-profile and native resource qualification remain
 comprehensive and preserve their existing manual authorization.
 
-The 15 current Cargo target cache steps use a fingerprint of every tracked
+The 18 current Cargo target cache steps use a fingerprint of every tracked
 file except paths explicitly classified as non-verification inputs, plus the
 hosted runner image, compiler, Python and installed Linux package fingerprints.
 Linux build prerequisites are installed before either cache or evidence

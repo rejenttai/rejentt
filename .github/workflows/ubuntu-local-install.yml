@@ -69,6 +69,7 @@ jobs:
           workflow: ubuntu-local-install.yml
           job: build-install-candidate
           token: ${{ github.token }}
+          force-fresh: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer) && 'true' || 'false' }}
       - name: Restore compatible Cargo build artifacts
         if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

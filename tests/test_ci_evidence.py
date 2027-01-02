@@ -620,6 +620,26 @@ class EvidenceArtifactTests(unittest.TestCase):
 
 
 class EvidenceDecisionTests(unittest.TestCase):
+    def test_explicit_stock_comparison_never_consults_reusable_receipt(self):
+        with (
+            patch.object(JOB_PLAN, "changed_paths_for_event",
+                         return_value=([], False, "fixture")),
+            patch.object(EVIDENCE, "GitHubActionsApi",
+                         side_effect=AssertionError("explicit qualification must execute")),
+        ):
+            decision = EVIDENCE.decide(
+                ROOT, workflow="ubuntu-local-install.yml", job="build-install-candidate",
+                matrix={}, event="pull_request", event_payload={},
+                repository="rejenttai/rejentt", repository_id=7,
+                token="read-only-token", force_fresh=True,
+            )
+        self.assertEqual(decision["action"], "execute")
+        self.assertIn("fresh qualification", decision["reason"])
+        workflow = (ROOT / ".github/workflows/ubuntu-local-install.yml").read_text()
+        action = (ROOT / ".github/actions/ci-evidence-check/action.yml").read_text()
+        self.assertIn("force-fresh: ${{ (github.event_name == 'pull_request'", workflow)
+        self.assertIn('--force-fresh "$FORCE_FRESH"', action)
+
     def test_boolean_matrix_lane_is_selected_with_canonical_identity(self):
         class EmptyEvidenceApi:
             def __init__(self, _repository, _token):

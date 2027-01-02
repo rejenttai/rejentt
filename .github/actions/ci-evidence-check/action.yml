@@ -15,6 +15,10 @@ inputs:
     description: Exact immutable artifacts from declared prerequisite jobs
     required: false
     default: '{}'
+  force-fresh:
+    description: Explicit workflow qualification that must execute on this runner
+    required: false
+    default: 'false'
   token:
     description: Read-only GitHub token for Actions evidence lookup and download
     required: true
@@ -48,6 +52,7 @@ runs:
         JOB_ID: ${{ inputs.job }}
         MATRIX_JSON: ${{ inputs.matrix-json }}
         INPUT_ARTIFACTS: ${{ inputs.input-artifacts-json }}
+        FORCE_FRESH: ${{ inputs.force-fresh }}
         GITHUB_TOKEN: ${{ inputs.token }}
         REPOSITORY_ID: ${{ github.repository_id }}
       run: |
@@ -61,7 +66,7 @@ runs:
           --event-path "$GITHUB_EVENT_PATH" \
           --repository "$GITHUB_REPOSITORY" \
           --repository-id "$REPOSITORY_ID" \
-          --input-artifacts-json "$INPUT_ARTIFACTS")
+          --input-artifacts-json "$INPUT_ARTIFACTS" --force-fresh "$FORCE_FRESH")
         DECISION_JSON="$decision" python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
         import json
         import os

@@ -554,7 +554,7 @@ def _check_name(template: str, matrix: dict) -> str:
 def decide(root: Path, *, workflow: str, job: str, matrix: dict,
            event: str, event_payload: dict, repository: str,
            repository_id: int, token: str | None,
-           input_artifacts: dict | None = None) -> dict:
+           input_artifacts: dict | None = None, force_fresh: bool = False) -> dict:
     """Use the one registered graph and authenticated API evidence for this job."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from ci_job_plan import (
@@ -575,7 +575,7 @@ def decide(root: Path, *, workflow: str, job: str, matrix: dict,
     candidates: dict[str, dict] = {}
     api_error = None
     spec = instances[full_id]["spec"]
-    if token and event in {"pull_request", "push"}:
+    if token and not force_fresh and event in {"pull_request", "push"}:
         api = GitHubActionsApi(repository, token)
         needed = {full_id}
         pending = [full_id]
@@ -635,7 +635,10 @@ def decide(root: Path, *, workflow: str, job: str, matrix: dict,
         fallback=fallback,
     )
     current = plan["jobs"][full_id]
-    if spec["selection"] in {"manual", "existing-trigger"}:
+    if force_fresh:
+        action = "execute"
+        reason = "explicit workflow condition requires fresh qualification"
+    elif spec["selection"] in {"manual", "existing-trigger"}:
         action = "execute"
         reason = "explicit workflow trigger authorized this job"
     elif current["state"] == "reused":
@@ -713,6 +716,7 @@ def main(argv: list[str] | None = None) -> int:
     decide_parser.add_argument("--repository-id", type=int, default=int(os.environ.get("GITHUB_REPOSITORY_ID", "0") or "0"))
     decide_parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
     decide_parser.add_argument("--input-artifacts-json", default="{}")
+    decide_parser.add_argument("--force-fresh", choices=("true", "false"), default="false")
 
     record_parser = commands.add_parser("record")
     record_parser.add_argument("--root", default=".")
@@ -784,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
                 repository_id=args.repository_id,
                 token=args.token or None,
                 input_artifacts=json.loads(args.input_artifacts_json),
+                force_fresh=args.force_fresh == "true",
             )
             print(json.dumps(decision, sort_keys=True, separators=(",", ":")))
             return 0
