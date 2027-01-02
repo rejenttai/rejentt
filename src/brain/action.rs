@@ -539,6 +539,9 @@ mod agent_question_action_tests {
             json!({"question":"Choose", "options":"first"}),
             json!({"question":"Choose", "extra":"ignored fields are not accepted"}),
             json!({"question":"bad\u{0007}prompt"}),
+            json!({"question":"bad\u{202e}prompt"}),
+            json!({"question":"tab\tprompt"}),
+            json!({"question":"Choose", "options":["Approve\u{202e} later"]}),
         ] {
             assert!(
                 matches!(

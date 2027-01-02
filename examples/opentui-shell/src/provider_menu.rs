@@ -1239,6 +1239,7 @@ impl ProviderMenu {
         if self.question_open
             || request.question.trim().is_empty()
             || request.options.len() > rejentt::agent_loop::MAX_AGENT_QUESTION_OPTIONS
+            || safe_question_text(&request.question) != request.question
         {
             return false;
         }
@@ -2763,6 +2764,16 @@ mod tests {
                 },
             ),
             "a choice with no visible text cannot be presented"
+        );
+        assert!(
+            !menu.open_question(
+                &app,
+                &AgentQuestionRequest {
+                    question: "bad\u{202e}prompt".into(),
+                    options: vec!["Approve later".into()],
+                },
+            ),
+            "a prompt changed by display sanitization cannot be presented"
         );
     }
 

@@ -9,6 +9,18 @@ use crate::contracts::goal_turn::{
 use crate::tools::MAX_PATCH_BYTES;
 use serde_json::Value;
 
+fn is_question_display_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 pub(crate) fn action_from_call(
     name: &str,
     arguments: &Value,
@@ -428,12 +440,13 @@ pub(crate) fn action_from_call(
             let question = string_argument(arguments, "question")?;
             if question.trim().is_empty()
                 || question.len() > MAX_AGENT_QUESTION_BYTES
-                || question
-                    .chars()
-                    .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+                || question.chars().any(|character| {
+                    (character.is_control() && character != '\n')
+                        || is_question_display_control(character)
+                })
             {
                 return Err(ModelError::InvalidArguments(
-                    "question must be nonempty, bounded text without terminal control characters",
+                    "question must be nonempty, bounded text without terminal or bidi formatting controls",
                 ));
             }
             let options = arguments
@@ -455,10 +468,13 @@ pub(crate) fn action_from_call(
                             ))?;
                             if option.trim().is_empty()
                                 || option.len() > MAX_AGENT_QUESTION_OPTION_BYTES
-                                || option.chars().any(char::is_control)
+                                || option.chars().any(|character| {
+                                    character.is_control()
+                                        || is_question_display_control(character)
+                                })
                             {
                                 return Err(ModelError::InvalidArguments(
-                                    "each option must be nonempty bounded text without control characters",
+                                    "each option must be nonempty bounded text without terminal or bidi formatting controls",
                                 ));
                             }
                             Ok(option.to_owned())
