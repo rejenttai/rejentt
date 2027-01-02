@@ -1,11 +1,9 @@
 # CI verification strategy
 
-Status: the local planner and gate tests pass. The full automatic PR run for
-`1b296103` passed after targeted recovery of the unavailable macOS native lane,
-the failed Linux OpenTUI lane and the resulting `verify` aggregate. New
-revisions still need a matched cross-revision runner-minute measurement and
-independent exact-head review. The required check remains `verify` for a
-review-ready pull request.
+Status: the full automatic PR run for `cdf88394` passed across Linux, macOS
+and Windows. The required check remains `verify` for a review-ready pull
+request. Run-specific incremental measurements and independent review are
+tracked on [Draft PR #1063](https://github.com/rejenttai/rejentt/pull/1063).
 
 ## Architecture
 
@@ -114,26 +112,15 @@ verification.
 | `ci-completion-signal.yml::signal` | Operational completion reporting over exact registered check identities. |
 
 This checkpoint does not yet satisfy every acceptance item. MSRV has five
-independently evidenced suite lanes. Verify now separates formatting,
-all-target compilation and Clippy; general Rust tests and documentation
-examples; App Server tests/build/handshake; model/Python; repository integrity;
-TUI runtime; release/package; and native host suites. The compile, general-test and App Server
-jobs depend on the platform compile job and restore the same OS/architecture
-Cargo target cache. Each unit has its own fingerprint and retry receipt. Verify
-does not yet publish those core build outputs as immutable artifacts with
-producer provenance; the installation build/test path does use a checksummed,
-provenance-bound artifact. Further build-artifact provenance and a matched
-cross-revision runner-minute measurement remain acceptance work.
-
-Exact-head hosted behavior now covers all automatic workflows on
-`1b296103362f0c7198926c9b303a13b20f2f1b76`: Verify, MSRV, Coverage, CodeQL,
-Audit and Ubuntu installation passed. The manual OpenTUI qualification was
-correctly skipped. Verify's first attempt had one runner-admission cancellation
-and one Linux runtime failure; `gh run rerun --failed` ran those two lanes and
-the required aggregate only, and the second attempt passed. This proves
-targeted same-commit recovery for that run. A matched cross-revision
-runner-minute comparison and independent exact-head review remain unverified.
-The PR stays Draft until all applicable requirements are closed.
+independently evidenced suite lanes. Verify separates formatting, all-target
+compilation and Clippy; general Rust tests and documentation examples; App
+Server checks; model/Python; integrity; TUI runtime; release/package; and
+native host suites. Core Verify jobs still exchange Cargo target caches rather
+than immutable build artifacts with producer provenance. The installation
+build/test path does use a checksummed, provenance-bound artifact. Several
+native and package groups also remain one retry unit per platform lane, so
+their test-level decomposition remains to be reviewed. The PR stays Draft
+until those applicable requirements and the independent review are complete.
 
 Draft and ready PRs use the same exact change-impact plan and stable required
 check identities. MSRV, Coverage, CodeQL and installation run automatically
@@ -160,16 +147,17 @@ test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. Verify-gate tests also reject missing, extra, failed or
 unexpectedly skipped registered job results. For hosted context, the full
-automatic verification on `1b296103` consumed 197.07 runner-minutes across the
-first attempt and its targeted same-commit recovery. The six automatic
-workflows spanned 67 minutes 59 seconds from their shared start to the last
-successful Verify gate. These are the comparison baselines. The first
-documentation-only revision (`5763729d`) did not demonstrate reuse: its run
-exposed that the GitHub API's canonical workflow path was rejected by the
-evidence lookup. This increment fixes that path check and excludes registered
-non-verification paths from fingerprints. A later documentation-only revision
-will measure cross-revision reuse against this baseline; no reduction is
-claimed until that run finishes.
+automatic full-plan run on `cdf88394e382820c80eedb235246fd1cb4864a44`
+completed 37 runner jobs and consumed 180.92 runner-minutes. Its automatic
+workflow runs were Verify `53238483386`, MSRV `53238483409`, Coverage
+`53238483434`, CodeQL `53238483430`, Audit `53238483408`, and Ubuntu install
+`53238483380`; OpenTUI no-video `53238483376` was correctly skipped. The
+comparison against the next docs-only PR revision is recorded in PR #1063.
+
+The exact-head local test results are 302 root tests passed and 46 script tests
+passed with 1 existing conditional skip. The hosted comparison above is the
+full-plan baseline, not a measured reduction. Cross-revision runner-minute
+reduction and independent exact-head review are still acceptance work.
 
 Draft runs execute automatic verification but do not grant release or manual
 native qualification authorization. Cross-revision evidence reuse, complete
