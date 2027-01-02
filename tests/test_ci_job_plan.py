@@ -44,9 +44,9 @@ class WorkflowRegistryTests(unittest.TestCase):
         )
         self.assertEqual(set(verify_jobs), {
             "plan-platforms", "qualify-managed-connect", "verify-platforms",
-            "verify-tui-runtime", "verify-release-package",
+            "verify-tui-runtime", "build-release-package", "verify-release-package",
             "verify-platform-tests", "verify-app-server",
-            "verify-platform-native", "verify-model-catalog", "verify-integrity",
+            "verify-platform-native", "verify-native-adapters", "verify-tui-contract", "verify-model-catalog", "verify-integrity",
             "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
         })
 
@@ -206,7 +206,10 @@ class WorkflowRegistryTests(unittest.TestCase):
             ("verify-tui-runtime", "run_tui"),
             ("verify-release-package", "run_release"),
         ):
-            self.assertEqual(jobs[job]["depends_on"], ["plan-platforms", "verify-platforms"])
+            expected = ["plan-platforms", "verify-platforms"]
+            if job == "verify-release-package":
+                expected.append("build-release-package")
+            self.assertEqual(jobs[job]["depends_on"], expected)
             self.assertEqual(jobs[job]["matrix_lanes"], jobs["verify-platforms"]["matrix_lanes"])
             self.assertEqual(jobs[job]["planner_output"], planner_output)
         workflow = (ROOT / ".github/workflows/verify.yml").read_text(encoding="utf-8")
@@ -215,15 +218,37 @@ class WorkflowRegistryTests(unittest.TestCase):
         self.assertIn("TUI_RUNTIME_RESULT: ${{ needs.verify-tui-runtime.result }}", workflow)
         self.assertIn("RELEASE_PACKAGE_RESULT: ${{ needs.verify-release-package.result }}", workflow)
         runtime = workflow.split("  verify-tui-runtime:\n", 1)[1].split(
-            "  verify-release-package:\n", 1
+            "  build-release-package:\n", 1
         )[0]
+        producer = workflow.split("  build-release-package:\n", 1)[1].split("  verify-release-package:\n", 1)[0]
         release = workflow.split("  verify-release-package:\n", 1)[1].split(
             "  verify-scoped-network-native:\n", 1
         )[0]
         self.assertIn("windows_debug_bundle_build", runtime)
         self.assertNotIn("windows_release_bundle_build", runtime)
-        self.assertIn("windows_release_bundle_build", release)
+        self.assertIn("windows_release_bundle_build", producer)
+        self.assertNotIn("windows_release_bundle_build", release)
+        self.assertIn("restore_release_build", release)
+        self.assertIn("artifact-ids: ${{ steps.candidate.outputs.artifact_id }}", release)
+        self.assertIn("input-artifacts-json: ${{ steps.candidate.outputs.output_artifacts_json }}", release)
         self.assertNotIn("windows_tui_preview", release)
+
+    def test_native_adapters_and_tui_contract_are_independent_required_groups(self):
+        registry = PLAN.load_registry(ROOT)
+        jobs = registry["workflows"]["verify.yml"]["jobs"]
+        self.assertIn("verify-native-adapters", jobs["verify"]["depends_on"])
+        self.assertIn("verify-tui-contract", jobs["verify"]["depends_on"])
+        workflow = (ROOT / ".github/workflows/verify.yml").read_text()
+        native = workflow.split("  verify-platform-native:\n", 1)[1].split("  verify-native-adapters:\n", 1)[0]
+        adapters = workflow.split("  verify-native-adapters:\n", 1)[1].split("  verify-tui-contract:\n", 1)[0]
+        for command in ("cargo test -p rejentt-sandbox", "cargo test -p rejentt-pty",
+                        "cargo test -p rejentt-windows-mxc-sandbox"):
+            self.assertIn(command, adapters)
+            self.assertNotIn(command, native)
+        runtime = workflow.split("  verify-tui-runtime:\n", 1)[1].split("  verify-release-package:\n", 1)[0]
+        contract = workflow.split("  verify-tui-contract:\n", 1)[1].split("  verify-tui-runtime:\n", 1)[0]
+        self.assertIn("cargo test --locked --features interactive-host", contract)
+        self.assertNotIn("cargo test --locked --features interactive-host", runtime)
 
     def test_registered_reusable_check_names_match_actual_matrix_job_names(self):
         registry = PLAN.load_registry(ROOT)
@@ -372,7 +397,7 @@ class WorkflowRegistryTests(unittest.TestCase):
             original = workflow.read_text(encoding="utf-8")
             workflow.write_text(
                 original.replace(
-                    "verify-tui-runtime, verify-release-package, verify-model-catalog, verify-integrity, verify-windows-native-mxc",
+                    "verify-tui-runtime, build-release-package, verify-release-package, verify-model-catalog, verify-integrity, verify-windows-native-mxc",
                     "verify-model-catalog, verify-integrity, verify-windows-native-mxc",
                     1,
                 ),
@@ -536,11 +561,9 @@ class IncrementalSelectionTests(unittest.TestCase):
         return evidence, fingerprints
 
     def plan_after_changed_inputs(self, paths, selected_lanes=None):
-        component_plan = PLANNER.classify_paths(paths)
-        planner_outputs = {
-            "run_tui": component_plan["run_tui"],
-            "run_release": component_plan["run_release"],
-        }
+        # Production admission always allows ordinary reusable jobs to
+        # validate evidence. Impact only determines whether it is compatible.
+        planner_outputs = {"run_tui": True, "run_release": True}
         evidence, fingerprints = self.prior_evidence()
         initial = PLAN.plan_jobs(
             self.registry, paths, evidence=evidence, fingerprints=fingerprints,
@@ -573,15 +596,15 @@ class IncrementalSelectionTests(unittest.TestCase):
         snapshot = self.plan_after_changed_inputs(["snapshots/models-dev/api.json"])
         self.assertEqual(
             snapshot["jobs"]["verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"]["state"],
-            "reused",
+            "execute",
         )
         self.assertEqual(
             snapshot["jobs"]["verify.yml::verify-platform-tests[os=ubuntu-22.04,run_catalog=true]"]["state"],
-            "reused",
+            "execute",
         )
         self.assertEqual(
             snapshot["jobs"]["verify.yml::verify-app-server[os=windows-latest,run_catalog=false]"]["state"],
-            "reused",
+            "execute",
         )
 
     def test_windows_only_source_change_selects_only_windows_core_and_app_server(self):
@@ -655,18 +678,25 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertEqual(result["jobs"][linux]["state"], "unaffected")
         self.assertEqual(result["jobs"][macos]["state"], "unaffected")
 
-    def test_model_catalog_snapshot_selects_only_catalog_and_linux_lane(self):
+    def test_embedded_model_snapshot_invalidates_compiled_consumers(self):
         result = self.plan_after_changed_inputs(["snapshots/models-dev/api.json"])
-        linux = "verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"
-        windows = "verify.yml::verify-platforms[os=windows-latest,run_catalog=false]"
-        macos = "verify.yml::verify-platforms[os=macos-15,run_catalog=false]"
-        catalog = "verify.yml::verify-model-catalog"
-        integrity = "verify.yml::verify-integrity"
-        self.assertEqual(result["jobs"][linux]["state"], "reused")
-        self.assertEqual(result["jobs"][windows]["state"], "reused")
-        self.assertEqual(result["jobs"][macos]["state"], "reused")
-        self.assertEqual(result["jobs"][catalog]["state"], "execute")
-        self.assertEqual(result["jobs"][integrity]["state"], "reused")
+        for lane in ("ubuntu-22.04,run_catalog=true", "macos-15,run_catalog=false",
+                     "windows-latest,run_catalog=false"):
+            for job in ("verify-platforms", "verify-app-server",
+                        "verify-tui-contract", "verify-tui-runtime",
+                        "verify-release-package"):
+                self.assertEqual(result["jobs"][f"verify.yml::{job}[os={lane}]"]["state"],
+                                 "execute")
+            self.assertEqual(result["jobs"][f"verify.yml::verify-native-adapters[os={lane}]"]["state"],
+                             "reused")
+        for owner in ("verify.yml::verify-model-catalog", "coverage.yml::coverage",
+                      "codeql.yml::analyze", "ubuntu-local-install.yml::build-install-candidate"):
+            self.assertEqual(result["jobs"][owner]["state"], "execute")
+        for suite in ("all-targets", "app-server", "opentui", "docs"):
+            self.assertEqual(result["jobs"][f"msrv.yml::msrv-suites[suite={suite}]"]["state"],
+                             "execute")
+        self.assertEqual(result["jobs"]["msrv.yml::msrv-suites[suite=sandbox]"]["state"], "reused")
+        self.assertEqual(result["jobs"]["verify.yml::verify-integrity"]["state"], "reused")
 
     def test_msrv_matrix_inputs_select_only_the_affected_suite(self):
         result = self.plan_after_changed_inputs(["examples/opentui-shell/src/main.rs"])
@@ -756,8 +786,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (37, 16, 16, 5))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 56.8, places=1)
+                         (46, 19, 22, 5))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 58.7, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 

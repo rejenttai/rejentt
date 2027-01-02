@@ -7,33 +7,36 @@ import sys
 
 
 def expected_steps(platform, *, component, release_qualification):
-    if component == "tui":
+    if component == "tui-contract":
+        if platform in {"Linux", "Windows", "macOS"}:
+            return {"tui_dependency_boundary": True, "tui_interactive_host": True}
+    elif component == "tui":
         if platform == "Linux":
             return {
-                "tui_dependency_boundary": True,
                 "tui_headless_cli_build": True,
-                "tui_interactive_host": True,
                 "linux_tui_runtime": True,
             }
         if platform == "Windows":
             return {
-                "tui_dependency_boundary": True,
-                "tui_interactive_host": True,
                 "windows_debug_bundle_build": True,
                 "windows_tui_preview": True,
             }
         if platform == "macOS":
             return {
-                "tui_dependency_boundary": True,
                 "tui_headless_cli_build": True,
-                "tui_interactive_host": True,
             }
+    elif component == "release-build":
+        if platform == "Linux":
+            return {"unix_release_bundle": True, "linux_release_native_prepare": True}
+        if platform == "Windows":
+            return {"windows_release_bundle_build": True}
+        if platform == "macOS":
+            return {"unix_release_bundle": True}
     elif component == "release":
         if platform == "Linux":
             return {
+                "restore_release_build": True,
                 "tui_dependency_boundary": True,
-                "unix_release_bundle": True,
-                "linux_release_native_prepare": True,
                 "linux_release_native_fs": True,
                 "linux_release_native_network": True,
                 "linux_release_package_smoke": True,
@@ -41,14 +44,14 @@ def expected_steps(platform, *, component, release_qualification):
             }
         if platform == "Windows":
             return {
+                "restore_release_build": True,
                 "tui_dependency_boundary": True,
-                "windows_release_bundle_build": True,
                 "windows_release_bundle": True,
             }
         if platform == "macOS":
             return {
+                "restore_release_build": True,
                 "tui_dependency_boundary": True,
-                "unix_release_bundle": True,
                 "macos_release_package_smoke": True,
                 "macos_installed_sandbox": release_qualification,
             }
@@ -58,7 +61,7 @@ def expected_steps(platform, *, component, release_qualification):
 def validate(platform, *, component, run_tui, run_release,
              release_qualification, outcomes):
     failures = []
-    requested = run_tui if component == "tui" else run_release if component == "release" else False
+    requested = run_tui if component in {"tui", "tui-contract"} else run_release if component in {"release", "release-build"} else False
     if not requested:
         return ["component is not selected by the planner"]
     for name, required in expected_steps(

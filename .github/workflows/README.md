@@ -95,7 +95,7 @@ recorded prior results cannot replace current host admission assertions.
 
 ## Inventory-to-implementation coverage
 
-The registry currently validates 10 workflow files, 26 declared jobs and 44
+The registry currently validates 10 workflow files, 29 declared jobs and 53
 expanded job instances. Its exact workflow/job inventory rejects unregistered
 jobs. The input globs and dependencies are the planner contract; changed paths
 that match no declared verification input trigger conservative full
@@ -107,11 +107,14 @@ verification.
 | `verify.yml::verify-platforms` (Linux, macOS, Windows) | Formatting, all-target compilation and platform-applicable Clippy checks, with one fingerprinted receipt per lane. |
 | `verify.yml::verify-platform-tests` (Linux, macOS) | General Rust targets and documentation examples run independently from compilation; Linux prepares and pins its bundled Bubblewrap helper for host tests. |
 | `verify.yml::verify-app-server` (Linux, macOS, Windows) | Optional WebSocket App Server integration, build and handshake checks run independently on each platform with per-lane evidence. |
+| `verify.yml::verify-native-adapters` (Linux, macOS, Windows) | Independent sandbox, PTY and MXC adapter suites retain per-lane evidence; host-specific positive qualification remains fresh in the native job. |
 | `verify.yml::verify-platform-native` (Linux, macOS, Windows) | Runs only directly affected native host lanes; exact attempt and success receipts are recorded, and host assertions run fresh for each selected lane. |
 | `verify.yml::verify-integrity` | Independently records and reuses exact patch whitespace, pinned upstream license hash and completion-signal evidence. |
 | `verify.yml::verify-model-catalog` | Independently retries the pinned/offline model catalog and Python helper suite, including snapshot-only changes that do not need the platform compile matrix. |
-| `verify.yml::verify-tui-runtime` (Linux, macOS, Windows) | Runs only when the planner selects `run_tui`; Linux OpenTUI runtime, Windows debug bundle/preview and renderer-independent host checks have per-lane evidence and retry independently. |
-| `verify.yml::verify-release-package` (Linux, macOS, Windows) | Runs only when the planner selects `run_release`; release-profile bundle/native/package smoke checks and explicit full-platform qualification have independent per-lane evidence. |
+| `verify.yml::verify-tui-contract` (Linux, macOS, Windows) | Independent renderer-free host and opt-in dependency contract tests. |
+| `verify.yml::verify-tui-runtime` (Linux, macOS, Windows) | Validates evidence or executes native renderer, Linux real-time runtime and Windows debug preview qualification with per-lane receipts. |
+| `verify.yml::build-release-package` (Linux, macOS, Windows) | Independent producer of the exact release bundle and applicable native fixture executable, with a bounded checksummed immutable archive. |
+| `verify.yml::verify-release-package` (Linux, macOS, Windows) | Independent consumer admits only an authenticated successful producer lane and verifies its archive identity, fingerprint, runner environment and checksum. Package/native smoke and explicit full-platform checks retain their original assertions. |
 | `verify.yml::verify-scoped-network-native` | Runs when its registered Linux/native inputs are affected; performs fresh host qualification and never reuses host evidence. |
 | `verify.yml::verify-windows-native-mxc` | Runs when registered Windows/native inputs are affected; preserves the existing exact WFP and cleanup assertions and always performs fresh host qualification. |
 | `verify.yml::qualify-managed-connect` | Explicit manual qualification remains outside automatic PR selection. |
@@ -134,15 +137,7 @@ This checkpoint does not yet satisfy every acceptance item. MSRV has five
 independently evidenced suite lanes. Verify separates formatting, all-target
 compilation and Clippy; general Rust tests and documentation examples; App
 Server checks; model/Python; integrity; TUI runtime; release/package; and
-native host suites. The shared build key now covers 15 cache steps across
-Verify, MSRV, Coverage, installation and OpenTUI qualification. Native
-resource qualification remains a separately authorized fresh build. GitHub
-cache objects are not individually inventoried as immutable
-build artifacts in evidence receipts. The installation build/test path does
-use a checksummed, provenance-bound artifact. Several native and
-package groups also remain one retry unit per platform lane, so their
-test-level decomposition remains to be reviewed. The PR stays Draft until
-those applicable requirements and the independent review are complete.
+native host suites. Immutable candidate archives now separate the installation and release build/test paths. The release producer can reuse a prior successful archive without copying it again, and the consumer binds its own evidence to that exact artifact ID and checksum. Native resource qualification remains a separately authorized fresh build; host-coupled lifecycle and cleanup assertions remain in one retry unit. GitHub Cargo cache objects are acceleration hints, not authoritative build evidence. A mismatched producer/consumer environment fails closed and requires a compatible producer attempt. Hosted transfer overhead, targeted retry, debug bundle decomposition and post-fix cross-commit behavior still require qualification; no unsupported performance claim is made. The PR stays Draft until applicable requirements and independent review are complete.
 
 Draft and ready PRs use the same exact change-impact plan and stable required
 check identities. MSRV, Coverage, CodeQL and installation run automatically

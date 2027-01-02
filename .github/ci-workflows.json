@@ -9,7 +9,8 @@
     "scripts/ci_evidence.py",
     "scripts/plan-draft-ci.py",
     "scripts/check_verify_gate.py",
-    "scripts/check_ci_aggregate.py"
+    "scripts/check_ci_aggregate.py",
+    "scripts/ci_artifact_transfer.py"
   ],
   "build_inputs": [
     "**"
@@ -56,7 +57,9 @@
             "tests/**",
             "Cargo.toml",
             "Cargo.lock",
-            "scripts/**"
+            "scripts/**",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [],
           "inputs_from": [],
@@ -86,7 +89,9 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms"
@@ -177,7 +182,9 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms",
@@ -248,7 +255,9 @@
             "build.rs",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms",
@@ -340,7 +349,9 @@
             "src/tools/workspace_safety/**",
             "src/**",
             "crates/**",
-            "tests/full_access_cli.rs"
+            "tests/full_access_cli.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms"
@@ -524,7 +535,9 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms"
@@ -578,7 +591,9 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms"
@@ -612,7 +627,9 @@
             "**/Cargo.toml",
             "**/Cargo.lock",
             "**/build.rs",
-            "docs/third-party-licenses.md"
+            "docs/third-party-licenses.md",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms",
@@ -706,13 +723,18 @@
             "**/Cargo.toml",
             "**/Cargo.lock",
             "**/build.rs",
-            "docs/third-party-licenses.md"
+            "docs/third-party-licenses.md",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [
             "plan-platforms",
-            "verify-platforms"
+            "verify-platforms",
+            "build-release-package"
           ],
-          "inputs_from": [],
+          "inputs_from": [
+            "build-release-package"
+          ],
           "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
           "toolchain": "rust-stable+python3.12",
           "check_name": "verify-release-package ({matrix.os}, {matrix.run_catalog})",
@@ -797,12 +819,291 @@
             "verify-scoped-network-native",
             "qualify-managed-connect",
             "verify-platform-tests",
-            "verify-app-server"
+            "verify-app-server",
+            "verify-native-adapters",
+            "verify-tui-contract",
+            "build-release-package"
           ],
           "inputs_from": [],
           "runner": "ubuntu-latest",
           "toolchain": "python3+bash",
           "check_name": "verify"
+        },
+        "verify-native-adapters": {
+          "selection": "impact",
+          "build_cache": "shared",
+          "inputs": [
+            "crates/rejentt-sandbox/**",
+            "crates/rejentt-bwrap/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "rust-toolchain.toml",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "build.rs"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
+          "toolchain": "rust-stable+python3.12+native-adapters",
+          "check_name": "verify-native-adapters ({matrix.os}, {matrix.run_catalog})",
+          "matrix_output": "matrix",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04",
+              "run_catalog": true
+            },
+            {
+              "os": "macos-15",
+              "run_catalog": false
+            },
+            {
+              "os": "windows-latest",
+              "run_catalog": false
+            }
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04,run_catalog=true": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*"
+              ]
+            },
+            "os=macos-15,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            }
+          }
+        },
+        "verify-tui-contract": {
+          "selection": "impact",
+          "build_cache": "shared",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/frontend_host.rs",
+            "tests/frontend_host/**",
+            "scripts/check-tui-dependency-boundary.py",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "rust-toolchain.toml",
+            "rust-toolchain",
+            "build.rs",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "vendor/**",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
+          ],
+          "depends_on": [
+            "plan-platforms",
+            "verify-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
+          "toolchain": "rust-stable+python3.12",
+          "check_name": "verify-tui-contract ({matrix.os}, {matrix.run_catalog})",
+          "matrix_output": "matrix",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04",
+              "run_catalog": true
+            },
+            {
+              "os": "macos-15",
+              "run_catalog": false
+            },
+            {
+              "os": "windows-latest",
+              "run_catalog": false
+            }
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04,run_catalog=true": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*"
+              ]
+            },
+            "os=macos-15,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            }
+          },
+          "planner_output": "run_tui"
+        },
+        "build-release-package": {
+          "selection": "impact",
+          "build_cache": "shared",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "docs/third-party-licenses.md",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
+          "toolchain": "rust-stable+python3.12",
+          "check_name": "build-release-package ({matrix.os}, {matrix.run_catalog})",
+          "matrix_output": "matrix",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04",
+              "run_catalog": true
+            },
+            {
+              "os": "macos-15",
+              "run_catalog": false
+            },
+            {
+              "os": "windows-latest",
+              "run_catalog": false
+            }
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04,run_catalog=true": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*"
+              ]
+            },
+            "os=macos-15,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            }
+          },
+          "planner_output": "run_release",
+          "exclude_inputs": [
+            "scripts/smoke-linux-binary-bundle.sh",
+            "scripts/smoke-portable-bundle.py",
+            "scripts/smoke-installed-native-sandbox.py",
+            "scripts/verify-native-test.sh",
+            "scripts/measure-workstream-frames.py",
+            "scripts/measure-workstream-pair.sh"
+          ]
         }
       }
     },
@@ -854,7 +1155,9 @@
                 "src/**",
                 "crates/**",
                 "tests/*.rs",
-                "tests/**/*.rs"
+                "tests/**/*.rs",
+                "snapshots/models-dev/api.json",
+                "snapshots/models-dev/metadata.json"
               ],
               "exclude": [
                 "src/bin/rejentt-app-server/**",
@@ -878,7 +1181,15 @@
                 "tests/app_server*.rs",
                 "tests/app_server_support/**",
                 "examples/app_server_probe.rs",
-                "examples/app_server_probe/**"
+                "examples/app_server_probe/**",
+                "snapshots/models-dev/api.json",
+                "snapshots/models-dev/metadata.json",
+                "src/**",
+                "crates/**",
+                "vendor/**",
+                "**/Cargo.toml",
+                "**/Cargo.lock",
+                "**/build.rs"
               ]
             },
             "suite=opentui": {
@@ -890,7 +1201,15 @@
                 "tests/frontend_host.rs",
                 "tests/headless_frontend.rs",
                 "scripts/check-opentui-shell.sh",
-                "vendor/opentui-no-video-0.9.19/**"
+                "vendor/opentui-no-video-0.9.19/**",
+                "snapshots/models-dev/api.json",
+                "snapshots/models-dev/metadata.json",
+                "src/**",
+                "crates/**",
+                "vendor/**",
+                "**/Cargo.toml",
+                "**/Cargo.lock",
+                "**/build.rs"
               ]
             },
             "suite=sandbox": {
@@ -908,7 +1227,14 @@
             },
             "suite=docs": {
               "include": [
-                "src/**"
+                "src/**",
+                "snapshots/models-dev/api.json",
+                "snapshots/models-dev/metadata.json",
+                "crates/**",
+                "vendor/**",
+                "**/Cargo.toml",
+                "**/Cargo.lock",
+                "**/build.rs"
               ]
             }
           }
@@ -955,7 +1281,9 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [],
           "inputs_from": [],
@@ -987,7 +1315,9 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [],
           "inputs_from": [],
@@ -1106,7 +1436,9 @@
             "**/Cargo.toml",
             "**/Cargo.lock",
             "**/build.rs",
-            "docs/third-party-licenses.md"
+            "docs/third-party-licenses.md",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [],
           "inputs_from": [],
@@ -1180,7 +1512,9 @@
             "scripts/build-opentui-**",
             "scripts/smoke-tui-**",
             "Cargo.toml",
-            "Cargo.lock"
+            "Cargo.lock",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [],
           "inputs_from": [],
@@ -1268,7 +1602,9 @@
             "rust-toolchain",
             "**/Cargo.toml",
             "**/Cargo.lock",
-            "**/build.rs"
+            "**/build.rs",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
           ],
           "depends_on": [],
           "inputs_from": [],

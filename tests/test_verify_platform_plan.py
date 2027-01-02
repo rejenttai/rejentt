@@ -487,13 +487,13 @@ class AggregateGateTests(unittest.TestCase):
                 "windows_debug_bundle_build": "success", "windows_tui_preview": "skipped",
             }, ["windows_tui_preview"]),
             ("Linux", "release", False, True, True, {
-                "tui_dependency_boundary": "success", "unix_release_bundle": "success",
-                "linux_release_native_prepare": "success", "linux_release_native_fs": "cancelled",
+                "tui_dependency_boundary": "success", "restore_release_build": "success",
+                "linux_release_native_fs": "cancelled",
                 "linux_release_native_network": "success", "linux_release_package_smoke": "success",
                 "linux_system_bwrap": "success",
             }, ["linux_release_native_fs"]),
             ("macOS", "release", False, True, True, {
-                "tui_dependency_boundary": "success", "unix_release_bundle": "success",
+                "tui_dependency_boundary": "success", "restore_release_build": "success",
                 "macos_release_package_smoke": "success", "macos_installed_sandbox": "success",
             }, []),
         )
@@ -726,14 +726,14 @@ class WorkflowPlannerTests(unittest.TestCase):
             )
             plan = json.loads(values["plan"])
             self.assertEqual(plan["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"])
-            self.assertEqual(plan["scope"], "model-catalog-only")
+            self.assertEqual(plan["scope"], "providers")
             self.assertEqual(values["platforms_required"], "true")
             self.assertEqual(values["model_catalog_required"], "true")
             self.assertEqual(values["platform_tests_required"], "true")
             self.assertEqual(values["app_server_required"], "true")
             self.assertEqual(values["run_tui"], "true")
             self.assertEqual(values["run_release"], "true")
-            self.assertEqual(values["native_mxc_required"], "false")
+            self.assertEqual(values["native_mxc_required"], "true")
 
             for name, event, draft, full, expected_scope, expected_platforms in (
                 (
