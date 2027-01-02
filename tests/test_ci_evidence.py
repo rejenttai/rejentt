@@ -3,10 +3,15 @@
 import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import ci_job_plan as JOB_PLAN
+
 SPEC = importlib.util.spec_from_file_location("ci_evidence", ROOT / "scripts/ci_evidence.py")
 EVIDENCE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(EVIDENCE)
@@ -375,6 +380,47 @@ class EvidenceArtifactTests(unittest.TestCase):
         self.assertFalse(EVIDENCE.output_artifacts_available(
             outputs, [], run_id=self.run_id, repository_id=7,
         )[0])
+
+
+class EvidenceDecisionTests(unittest.TestCase):
+    def test_boolean_matrix_lane_is_selected_with_canonical_identity(self):
+        class EmptyEvidenceApi:
+            def __init__(self, _repository, _token):
+                pass
+
+            def artifacts(self):
+                return []
+
+        for matrix in (
+            {"os": "ubuntu-22.04", "run_catalog": True},
+            {"os": "windows-latest", "run_catalog": False},
+        ):
+            with (
+                patch.object(
+                    JOB_PLAN,
+                    "changed_paths_for_event",
+                    return_value=(["src/main.rs"], False, "fixture"),
+                ),
+                patch.object(EVIDENCE, "GitHubActionsApi", EmptyEvidenceApi),
+            ):
+                result = EVIDENCE.decide(
+                    ROOT,
+                    workflow="verify.yml",
+                    job="verify-platforms",
+                    matrix=matrix,
+                    event="pull_request",
+                    event_payload={},
+                    repository="rejenttai/rejentt",
+                    repository_id=7,
+                    token="read-only-token",
+                )
+
+            with self.subTest(matrix=matrix):
+                self.assertEqual(result["action"], "execute")
+                self.assertEqual(
+                    result["reason"],
+                    "direct or transitive input impact; previous evidence unavailable",
+                )
 
 
 if __name__ == "__main__":

@@ -448,9 +448,7 @@ def decide(root: Path, *, workflow: str, job: str, matrix: dict,
     for candidate_id in {full_id, *instances[full_id]["input_dependencies"]}:
         candidate = instances[candidate_id]
         if candidate["matrix"] is not None:
-            lane = ",".join(
-                f"{key}={candidate['matrix'][key]}" for key in sorted(candidate["matrix"])
-            )
+            lane = _matrix_suffix(candidate["matrix"]).strip("[]")
             lane_selection.setdefault(candidate["base_id"], set()).add(lane)
     plan_fingerprints = dict(fingerprints)
     plan_fingerprints[full_id] = current_fingerprint
