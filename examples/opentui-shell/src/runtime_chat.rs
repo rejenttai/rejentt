@@ -3560,6 +3560,28 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn terminal_bytes_after_dialog_escape_keep_composer_caret_at_grapheme_end() {
+        let (app, chat) = test_chat(24);
+        app.type_text("draft");
+        app.press("ctrl+p");
+        app.type_text("no-such-command-zq");
+        app.press("enter");
+        app.type_text("x");
+        app.press("esc");
+        assert!(!chat.borrow().menu.is_open());
+        assert!(chat.borrow().shell.draft.is_focused());
+
+        app.feed(b"Y");
+        app.feed("ก้".as_bytes());
+        app.feed(b"\x7f");
+
+        let chat = chat.borrow();
+        assert_eq!(chat.shell.draft.text(), "draftY");
+        assert!(app.render().text().contains("draftY"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn agent_question_stacks_over_an_open_menu_and_restores_it_after_answer() {
         let (app, chat) = test_chat(24);
         let _cancellation = idle_worker(&app, &mut chat.borrow_mut());

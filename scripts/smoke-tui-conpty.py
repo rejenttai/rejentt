@@ -415,6 +415,15 @@ def exercise_command_dialog(c):
     c.output.expect(b"Workspace captured", allow_wrap=True)
     c.write(b"draft")
     c.output.expect(b"draft", allow_cursor_visibility=True)
+    # Qualify the same grapheme deletion in the composer before any overlay.
+    # If this passes and the identical sequence fails after Escape below, the
+    # regression is in focus restoration or the post-dialog layout lifecycle.
+    c.write(b"Y")
+    c.output.expect(b"draftY", allow_cursor_visibility=True)
+    c.write("ก้".encode("utf-8"))
+    c.output.expect("draftYก้".encode("utf-8"), allow_cursor_visibility=True)
+    c.write(b"\x7f")
+    c.output.expect(b"draftY", allow_cursor_visibility=True)
     c.write(b"\x10")
     c.output.expect(b"Search commands", allow_wrap=True)
     c.write(b"no-such-command-zq")
@@ -426,12 +435,12 @@ def exercise_command_dialog(c):
     # HomeScreen's intro is covered by the centered modal. Its full text being
     # freshly visible proves that Escape restored the underlying surface.
     c.output.expect(b"A native workspace for agent tasks", allow_wrap=True)
-    c.write(b"Y")
-    c.output.expect(b"draftY", allow_cursor_visibility=True)
+    c.write(b"Z")
+    c.output.expect(b"draftYZ", allow_cursor_visibility=True)
     c.write("ก้".encode("utf-8"))
-    c.output.expect("draftYก้".encode("utf-8"), allow_cursor_visibility=True)
+    c.output.expect("draftYZก้".encode("utf-8"), allow_cursor_visibility=True)
     c.write(b"\x7f")
-    c.output.expect(b"draftY", allow_cursor_visibility=True)
+    c.output.expect(b"draftYZ", allow_cursor_visibility=True)
     c.write(b"\x0fsecond")
     c.output.expect(b"second", allow_cursor_visibility=True)
     c.resize(32, 9)
@@ -439,7 +448,7 @@ def exercise_command_dialog(c):
     c.write(b"\x1b[DZ")
     c.output.expect(b"seconZd", allow_cursor_visibility=True)
     c.resize(80, 24)
-    c.output.expect(b"draftY", allow_cursor_visibility=True)
+    c.output.expect(b"draftYZ", allow_cursor_visibility=True)
     c.output.expect(b"seconZd", allow_cursor_visibility=True)
     c.write(b"\x03")
     if c.wait(5000) != 0:
