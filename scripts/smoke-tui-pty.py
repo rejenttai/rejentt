@@ -74,6 +74,24 @@ def wait_for_screen_text(fd, screen, marker, timeout=8):
         screen.feed(data)
 
 
+def assert_centered_overlay_keeps_chat_visible(screen, label):
+    rows = [screen.row_text(row) for row in range(1, screen.rows + 1)]
+    bounds = []
+    for row in rows:
+        left = row.find("╭")
+        right = row.rfind("╮")
+        if 0 < left < right < screen.cols - 1:
+            bounds.append((left, right))
+    if not bounds:
+        raise RuntimeError(f"{label} overlay did not render inside the terminal viewport")
+    left, right = min(bounds, key=lambda edges: edges[1] - edges[0])
+    if abs(left - (screen.cols - right - 1)) > 2:
+        raise RuntimeError(f"{label} overlay was not centered in the terminal viewport")
+    visible = "\n".join(rows)
+    if "draft" not in visible or "Manual model required" not in visible:
+        raise RuntimeError(f"{label} overlay hid the composer or its status footer")
+
+
 def assert_viewer_restored_paste_mode(master, slave, output, label):
     # OpenTUI owns bracketed paste for its input parser and must disable it
     # when the native application exits. Queue a marker behind its last write
@@ -2691,9 +2709,11 @@ def smoke_bare_nested_connect(cli):
             os.write(master, b"\r")
             wait_for_screen_text(master, screen, "Search providers")
             wait_for_screen_text(master, screen, "OpenAI (openai)")
+            assert_centered_overlay_keeps_chat_visible(screen, "provider list")
             os.write(master, b"\r")
             wait_for_screen_text(master, screen, "Connection information")
             wait_for_screen_text(master, screen, "No connection tested")
+            assert_centered_overlay_keeps_chat_visible(screen, "provider information")
             os.write(master, b"\x1b")
             wait_for_screen_text(master, screen, "Search providers")
             if any("Connection information" in row for row in screen.text_tail()):
@@ -2723,7 +2743,7 @@ def smoke_bare_nested_connect(cli):
                 process.wait(timeout=5)
             os.close(master)
             os.close(slave)
-    print("Unix PTY: bare Connect is centered, captures keys and restores parent, draft and caret")
+    print("Unix PTY: nested provider overlays are centered and preserve the composer; parent, draft and caret restore")
 
 
 def smoke_chat_uses_saved_session_model(binary, *, bare=False):
