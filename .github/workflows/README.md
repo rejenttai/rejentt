@@ -1,8 +1,10 @@
 # CI verification strategy
 
-Status: Draft PR #1063 remains open while the final exact-head run, artifact
-provenance work and independent review remain pending. The required check
-remains `verify` for a review-ready pull request.
+Status: the full automatic run for `aa893aade8324166964d3a86c4c7e152f401f0e2`
+passed across Linux, macOS and Windows. Draft PR #1063 remains open while
+post-fix cross-revision measurement, shared build-artifact provenance and
+independent review remain pending. The required check remains `verify` for a
+review-ready pull request.
 
 ## Architecture
 
@@ -163,6 +165,19 @@ installation. The run also exposed TUI/release matrix check-name drift; this
 revision fixes that mapping and makes the registry reject future drift. The
 24.2% result records behavior before that fix and is not the final measurement.
 
+The exact-head full run for `aa893aade8324166964d3a86c4c7e152f401f0e2`
+succeeded across all automatic workflows. It completed 39 positive-duration
+job executions and used 186.27 summed runner-minutes, including one targeted
+MSRV OpenTUI retry and its successful aggregate rerun. The first OpenTUI
+attempt timed out before contacting its local provider fixture; the retry
+passed the native multiline submission, provider, cancellation and terminal
+restoration checks. The code-changing commit updated the shared CI planner and
+registry, so its prior receipts were invalidated and no cross-revision reuse
+was expected on this run. Verify `53255797253`, MSRV `53255797229`, Coverage
+`53255797238`, CodeQL `53255797145`, Audit `53255797176`, and Ubuntu install
+`53255797262` succeeded. OpenTUI no-video `53255797254` remained correctly
+skipped without manual authorization.
+
 At this revision, `python3 -B tests/test_ci_evidence.py` passed 10 tests,
 `python3 -B -m unittest discover -s tests -p 'test_*.py'` passed 306 root
 workflow tests, and `python3 -B -m unittest discover -s scripts/tests` passed
@@ -171,12 +186,12 @@ workflow tests, and `python3 -B -m unittest discover -s scripts/tests` passed
 is a full-plan baseline, not a measured reduction.
 
 Draft runs execute automatic verification but do not grant release or manual
-native qualification authorization. The measured cross-revision run confirms
-reuse and a runner-minute reduction, while the corrected check-name mapping
-still needs exact-head hosted verification. Complete shared build-artifact
-provenance, the post-fix runner-minute measurement and independent exact-head
-review remain pending. These results are not claimed as completed product CI
-qualification.
+native qualification authorization. The measured pre-fix cross-revision run
+confirms reuse and a runner-minute reduction. The corrected check-name mapping
+passed exact-head hosted verification. Complete shared build-artifact
+provenance, post-fix cross-revision runner-minute measurement and independent
+exact-head review remain pending. These results are not claimed as completed
+product CI qualification.
 
 ## Explicit Linux resource qualification
 
