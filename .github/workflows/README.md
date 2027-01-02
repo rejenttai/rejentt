@@ -64,11 +64,26 @@ current base, and hashes its declared inputs. Changed bases, missing Git objects
 unreproducible merge trees or incomplete API trees cause fresh execution. This
 assumes trusted same-repository workflow authors; fork receipts remain excluded.
 Evidence is stored as immutable versioned attempt and success receipts. A
-newer failed attempt invalidates an older success. Missing,
+newer failed attempt invalidates an older success. Before an automatically
+reusable job starts verification effects, the record action publishes and
+independently confirms one immutable, exact-input discovery index per run,
+job and lane. The index is never evidence of successful verification; it
+locates matching runs without scanning unrelated workflow history capped at
+1,000 results. A later retry discovers the same immutable index without
+overwriting it. Its verified 60-day retention covers GitHub's documented
+30-day rerun window and the 30-day receipt validity window. The evidence
+service authenticates matching run identity and attempt bounds (at most 50
+reruns), then requests exact registered attempt and success names. Missing,
 expired, mismatching, malformed, incompatible or unavailable evidence schedules
-execution. Receipt discovery queries exact registered names within the relevant
-workflow attempt window, not a repository-wide artifact scan; incomplete
-inventories fail closed to execution. Build-output consumers verify that referenced artifacts still exist
+fresh execution; a newer known missing attempt receipt, orphan receipt,
+ambiguous inventory or invalidated result prohibits reuse. An unavailable
+index admission API or insufficient configured index retention fails the
+record action before verification effects instead of manufacturing receipts.
+The repository-owner trust boundary includes retention and administrator
+deletion: read-only workflow tokens cannot delete indexes, but deliberate
+administrative deletion can erase evidence of an entire attempt, so this
+mechanism is not a tamper-proof audit ledger against administrators.
+Build-output consumers verify that referenced artifacts still exist
 in the trusted producer run before reuse. An unavailable artifact therefore
 causes a producer rebuild and dependent verification, not a skipped pass.
 
@@ -167,9 +182,9 @@ both evidence reuse and the exact Cargo cache key.
 ## Verification status and measurement
 
 The local planner fixture `docs/third-party-licenses.md` uses a full-run
-baseline of 37 automatic verification job instances. With compatible prior
-receipts, the registry plan executes 16 jobs, reuses 16, and marks 5 unaffected
-jobs (56.8% fewer job executions for that fixture). The planner
+baseline of 48 automatic verification job instances. With compatible prior
+receipts, the registry plan executes 21 jobs, reuses 22, and marks 5 unaffected
+jobs (56.25% fewer executed job instances in the deterministic fixture; not measured hosted runner savings). The planner
 test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. Verify-gate tests also reject missing, extra, failed or

@@ -53,6 +53,47 @@ runs:
           --output "$RUNNER_TEMP/ci-evidence/ci-evidence.json")
         echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
 
+    - name: Check immutable exact-input discovery index
+      id: index
+      if: inputs.kind == 'attempt'
+      shell: bash
+      env:
+        WORKFLOW_FILE: ${{ inputs.workflow }}
+        JOB_ID: ${{ inputs.job }}
+        MATRIX_JSON: ${{ inputs.matrix-json }}
+        INPUT_FINGERPRINT: ${{ inputs.input-fingerprint }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        python3 -B scripts/ci_evidence.py index --workflow "$WORKFLOW_FILE" --job "$JOB_ID" \
+          --matrix-json "$MATRIX_JSON" --input-fingerprint "$INPUT_FINGERPRINT" >> "$GITHUB_OUTPUT"
+
+    - name: Publish immutable discovery index before verification effects
+      id: index-upload
+      if: inputs.kind == 'attempt' && steps.index.outputs.required == 'true' && steps.index.outputs.present == 'false'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.index.outputs.index_name }}
+        path: ${{ runner.temp }}/ci-evidence/ci-evidence.json
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 60
+
+    - name: Verify new discovery index is immutable and retained before admission
+      if: inputs.kind == 'attempt' && steps.index.outputs.required == 'true' && steps.index.outputs.present == 'false'
+      shell: bash
+      env:
+        WORKFLOW_FILE: ${{ inputs.workflow }}
+        JOB_ID: ${{ inputs.job }}
+        MATRIX_JSON: ${{ inputs.matrix-json }}
+        INPUT_FINGERPRINT: ${{ inputs.input-fingerprint }}
+        GITHUB_TOKEN: ${{ github.token }}
+        INDEX_ID: ${{ steps.index-upload.outputs.artifact-id }}
+      run: |
+        set -euo pipefail
+        python3 -B scripts/ci_evidence.py index --workflow "$WORKFLOW_FILE" --job "$JOB_ID" \
+          --matrix-json "$MATRIX_JSON" --input-fingerprint "$INPUT_FINGERPRINT" --expected-id "$INDEX_ID"
+
     - name: Store immutable evidence receipt for 30 days
       id: upload
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

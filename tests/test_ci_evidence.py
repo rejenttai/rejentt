@@ -245,30 +245,169 @@ class EvidenceArtifactTests(unittest.TestCase):
         self.assertFalse(compatible)
         self.assertIn("event differs", reason)
 
-    def test_production_receipt_lookup_filters_exact_registered_names(self):
-        api = EVIDENCE.GitHubActionsApi("example/product", "read-only-token")
+    def discovery_index(self, **changes):
+        return {
+            "id": 701, "name": EVIDENCE.index_name(
+                self.workflow, self.job, self.fingerprint, self.matrix,
+            ),
+            "created_at": "2026-12-05T00:00:00Z",
+            "expires_at": "2027-02-03T00:00:00Z",
+            "expired": False,
+            "workflow_run": {
+                "id": self.run_id, "repository_id": 7, "head_repository_id": 7,
+            },
+            **changes,
+        }
+
+    def production_receipts(self, *, indexes=None, run_attempt=2, receipt_attempt=2,
+                            missing_job=False, lookup=False):
+        """Model exact artifact names; unrelated history is deliberately huge."""
         from urllib.parse import parse_qs, urlsplit
+        api = EVIDENCE.GitHubActionsApi("example/product", "read-only-token")
         captured = []
+        index = self.discovery_index()
+        indexes = [index] if indexes is None else indexes
+        artifacts = []
+        for item, kind in zip(self.artifacts(), ("attempt", "success")):
+            artifacts.append({**item, "name": EVIDENCE.artifact_name(
+                kind, self.workflow, self.job, self.fingerprint, self.matrix,
+                receipt_attempt,
+            )})
 
         def get(resource):
             captured.append(resource)
             query = parse_qs(urlsplit(resource).query)
             if resource.startswith("actions/workflows/"):
-                self.assertEqual(query["event"], ["pull_request"])
-                return {"workflow_runs": [{"run_attempt": 2}]}
+                self.fail("unrelated workflow inventory must not be scanned (2433 runs)")
             if resource.startswith("actions/artifacts?"):
-                self.assertEqual(len(query["name"]), 1)
-                return {"artifacts": [{"id": len(captured), "name": query["name"][0]}]}
+                name = query["name"][0]
+                items = indexes if name == index["name"] else [
+                    item for item in artifacts if item["name"] == name
+                ]
+                return {"total_count": len(items), "artifacts": items}
+            if resource == f"actions/runs/{self.run_id}":
+                return self.run_record(id=self.run_id, run_attempt=run_attempt,
+                                       updated_at="2027-01-01T23:30:00Z")
+            if resource == f"actions/runs/{self.run_id}/attempts/{receipt_attempt}":
+                return self.run_record(id=self.run_id, run_attempt=receipt_attempt)
+            if (run_attempt != receipt_attempt
+                    and resource == f"actions/runs/{self.run_id}/attempts/{run_attempt}/jobs?per_page=100"):
+                jobs = [{"name": self.check_name, "status": "completed",
+                         "conclusion": "failure", "run_attempt": run_attempt,
+                         "started_at": "2027-01-01T23:00:00Z"}] if missing_job else []
+                return {"total_count": len(jobs), "jobs": jobs}
+            if resource == f"actions/runs/{self.run_id}/attempts/{receipt_attempt}/jobs?per_page=100":
+                jobs = [{"name": self.check_name, "status": "completed",
+                         "conclusion": "success", "run_attempt": receipt_attempt,
+                         "started_at": self.created}]
+                return {"total_count": len(jobs), "jobs": jobs}
             raise AssertionError(resource)
 
+        args = dict(workflow=self.workflow, job=self.job, fingerprint=self.fingerprint,
+                    matrix=self.matrix, event="pull_request",
+                    since=datetime(2026, 12, 3, tzinfo=timezone.utc),
+                    repository_id=7, check_name=self.check_name)
         with patch.object(api, "get", side_effect=get):
-            receipts = api.receipts(
-                workflow=self.workflow, job=self.job, fingerprint=self.fingerprint,
-                matrix=self.matrix, event="pull_request", since=self.now,
-            )
-        self.assertEqual(len(receipts), 4)
-        self.assertEqual(len(captured), 5)
-        self.assertTrue(all("name=" in request for request in captured[1:]))
+            if lookup:
+                result = EVIDENCE.lookup_evidence(
+                    api, repository_id=7, workflow=self.workflow, job=self.job,
+                    check_name=self.check_name, input_fingerprint=self.fingerprint,
+                    matrix=self.matrix, event="pull_request", now=self.now,
+                )
+            else:
+                result = api.receipts(**args)
+        return result, captured
+
+    def test_indexed_production_lookup_authenticates_exact_run_and_lane(self):
+        result, captured = self.production_receipts(lookup=True)
+        self.assertEqual(result["success_artifact_id"], 801)
+        self.assertEqual(result["source_sha"], "b" * 40)
+        self.assertEqual(result["run_attempt"], 2)
+        self.assertEqual(len(captured), 8)
+
+    def test_production_receipt_lookup_filters_exact_registered_names(self):
+        receipts, captured = self.production_receipts()
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(len(captured), 6)
+        self.assertTrue(all("name=" in request for request in captured
+                            if request.startswith("actions/artifacts?")))
+
+    def test_legacy_receipts_without_admission_index_are_not_reused(self):
+        receipts, captured = self.production_receipts(indexes=[])
+        self.assertEqual(receipts, [])
+        self.assertEqual(len(captured), 1)
+
+    def test_high_supported_rerun_count_is_discovered_without_workflow_scan(self):
+        receipts, captured = self.production_receipts(run_attempt=51, receipt_attempt=51)
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(len(captured), 104)
+        with self.assertRaisesRegex(RuntimeError, "workflow identity"):
+            self.production_receipts(run_attempt=52, receipt_attempt=51)
+
+    def test_newer_failed_attempt_without_receipt_blocks_old_success(self):
+        with self.assertRaisesRegex(RuntimeError, "lacks an immutable attempt receipt"):
+            self.production_receipts(run_attempt=3, receipt_attempt=2, missing_job=True)
+        # Different job was retried; the indexed lane's previous attempt is
+        # still the latest actual execution, so its receipt remains visible.
+        receipts, _ = self.production_receipts(run_attempt=3, receipt_attempt=2)
+        self.assertEqual(len(receipts), 2)
+
+    def test_index_requires_actual_identity_uniqueness_and_retention(self):
+        index = self.discovery_index()
+        valid = dict(name=index["name"], run_id=self.run_id, repository_id=7,
+                     head_repository_id=7, expected_id=index["id"])
+        EVIDENCE.validate_discovery_index(index, **valid)
+        for mutation in (
+            {"expires_at": "2027-01-04T00:00:00Z"}, {"expired": True},
+            {"id": 999}, {"workflow_run": {"id": 999, "repository_id": 7,
+                                             "head_repository_id": 7}},
+        ):
+            with self.subTest(mutation=mutation), self.assertRaises(RuntimeError):
+                EVIDENCE.validate_discovery_index({**index, **mutation}, **valid)
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            self.production_receipts(indexes=[index, {**index, "id": 702}])
+
+    def test_current_run_index_requires_confirmed_upload_identity(self):
+        index = self.discovery_index()
+        common = dict(name=index["name"], run_id=self.run_id, repository_id=7,
+                      head_repository_id=7, now=self.now)
+        api = EVIDENCE.GitHubActionsApi("example/product", "read-only-token")
+        with patch.object(api, "get", return_value={"total_count": 0, "artifacts": []}):
+            self.assertFalse(EVIDENCE.current_discovery_index(api, **common))
+        with patch.object(api, "get", return_value={"total_count": 1, "artifacts": [index]}):
+            self.assertTrue(EVIDENCE.current_discovery_index(api, **common, expected_id=index["id"]))
+            with self.assertRaisesRegex(RuntimeError, "identity or retention"):
+                EVIDENCE.current_discovery_index(api, **common, expected_id=999)
+        with patch.object(api, "get", return_value={"total_count": 2, "artifacts": [index, index]}):
+            with self.assertRaisesRegex(RuntimeError, "inventory"):
+                EVIDENCE.current_discovery_index(api, **common)
+
+    def test_visible_orphan_receipt_invalidates_older_indexed_success(self):
+        index = self.discovery_index()
+        orphan = {**self.artifacts()[0], "id": 9999,
+                  "workflow_run": {"id": 321, "head_repository_id": 7, "repository_id": 7}}
+        api = EVIDENCE.GitHubActionsApi("example/product", "read-only-token")
+        def response(resource):
+            if resource == f"actions/runs/{self.run_id}":
+                return self.run_record(id=self.run_id)
+            from urllib.parse import parse_qs, urlsplit
+            name = parse_qs(urlsplit(resource).query)["name"][0]
+            items = [index] if name == index["name"] else [
+                item for item in [*self.artifacts(), orphan] if item["name"] == name
+            ]
+            return {"total_count": len(items), "artifacts": items}
+        with patch.object(api, "get", side_effect=response):
+            with self.assertRaisesRegex(RuntimeError, "unindexed matching receipt"):
+                api.receipts(workflow=self.workflow, job=self.job, fingerprint=self.fingerprint,
+                             matrix=self.matrix, event="pull_request", repository_id=7,
+                             check_name=self.check_name, since=datetime(2026, 12, 3, tzinfo=timezone.utc))
+
+    def test_named_inventory_truncation_never_qualifies(self):
+        api = EVIDENCE.GitHubActionsApi("example/product", "read-only-token")
+        for response in ({"total_count": 1001, "artifacts": []},
+                         {"total_count": 2, "artifacts": [{"name": "index", "id": 1}]}):
+            with patch.object(api, "get", return_value=response), self.assertRaises(RuntimeError):
+                api.artifacts("index")
 
     def artifacts(self):
         common = {
@@ -298,8 +437,8 @@ class EvidenceArtifactTests(unittest.TestCase):
         def get(self, path):
             self.requests.append(path)
             if path.endswith("/jobs?per_page=100"):
-                return {"jobs": self._jobs}
-            return self._run
+                return {"jobs": self._jobs, "total_count": len(self._jobs)}
+            return {**self._run, "id": int(path.split("/")[2])}
 
     def run_record(self, **overrides):
         return {

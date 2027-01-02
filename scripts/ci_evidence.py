@@ -13,12 +13,17 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
 SCHEMA = 2
+# GitHub documents up to 50 reruns within 30 days of original execution.
+MAX_RUN_ATTEMPT = 51
+INDEX_RETENTION_DAYS = 60
+INDEX_MINIMUM_TTL = timedelta(days=INDEX_RETENTION_DAYS) - timedelta(minutes=1)
 
 
 def _canonical(value: object) -> bytes:
@@ -55,6 +60,12 @@ def artifact_name(kind: str, workflow: str, job: str, fingerprint: str,
         f"ci-{kind}-v2-{_slug(workflow)}-{_slug(job)}-"
         f"{matrix_fingerprint(matrix)}-{fingerprint}-{attempt}"
     )
+
+
+def index_name(workflow: str, job: str, fingerprint: str, matrix: dict) -> str:
+    """One immutable discovery name per matching job and workflow run."""
+    attempt = artifact_name("attempt", workflow, job, fingerprint, matrix, 1)
+    return attempt.replace("ci-attempt-", "ci-index-", 1).rsplit("-", 1)[0]
 
 
 def runner_facts(*, runner: str, toolchain: str, matrix: dict,
@@ -359,6 +370,45 @@ def _parse_utc(value: object) -> datetime | None:
         return None
 
 
+def validate_discovery_index(artifact: dict, *, name: str, run_id: int,
+                             repository_id: int, head_repository_id: int,
+                             expected_id: int | None = None,
+                             minimum_expiry: datetime | None = None) -> None:
+    if not isinstance(artifact, dict):
+        raise RuntimeError("immutable discovery index is malformed")
+    pointer = artifact.get("workflow_run")
+    created = _parse_utc(artifact.get("created_at"))
+    expires = _parse_utc(artifact.get("expires_at"))
+    if (artifact.get("name") != name or artifact.get("expired") is not False
+            or type(artifact.get("id")) is not int or artifact["id"] < 1
+            or (expected_id is not None and artifact["id"] != expected_id)
+            or not isinstance(pointer, dict) or pointer.get("id") != run_id
+            or pointer.get("repository_id") != repository_id
+            or pointer.get("head_repository_id") != head_repository_id
+            or created is None or expires is None or expires - created < INDEX_MINIMUM_TTL
+            or (minimum_expiry is not None and expires < minimum_expiry)):
+        raise RuntimeError("immutable discovery index identity or retention is insufficient")
+
+
+def current_discovery_index(api, *, name: str, run_id: int, repository_id: int,
+                            head_repository_id: int, expected_id: int | None = None,
+                            now: datetime | None = None) -> bool:
+    """Find the unique immutable index for the current run, before test effects."""
+    result = api.get(f"actions/runs/{run_id}/artifacts?" + urlencode({"name": name}))
+    artifacts = result.get("artifacts")
+    if (not isinstance(artifacts, list) or type(result.get("total_count")) is not int
+            or result["total_count"] != len(artifacts) or len(artifacts) > 1):
+        raise RuntimeError("current immutable discovery index inventory is incomplete")
+    if not artifacts:
+        return False
+    validate_discovery_index(
+        artifacts[0], name=name, run_id=run_id, repository_id=repository_id,
+        head_repository_id=head_repository_id, expected_id=expected_id,
+        minimum_expiry=(now or datetime.now(timezone.utc)) + timedelta(days=30),
+    )
+    return True
+
+
 class GitHubActionsApi:
     """Read-only GitHub Actions API adapter for authenticated evidence lookup."""
 
@@ -376,59 +426,159 @@ class GitHubActionsApi:
         })
         try:
             with urlopen(request, timeout=20) as response:
-                return json.loads(response.read())
+                data = json.loads(response.read())
+                if not isinstance(data, dict):
+                    raise RuntimeError("GitHub Actions evidence API response is malformed")
+                return data
         except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeError("GitHub Actions evidence API unavailable") from exc
 
     def artifacts(self, name: str) -> list[dict]:
-        """Fetch only receipts with an exact registered name, not all repo artifacts."""
+        """Fetch exact registered names with a complete, consistent inventory."""
         if name in self._artifact_cache:
             return self._artifact_cache[name]
         result = []
+        seen = set()
+        total = None
         for page in range(1, 11):
             data = self.get("actions/artifacts?" + urlencode({
                 "name": name, "per_page": 100, "page": page,
             }))
             batch = data.get("artifacts")
-            if not isinstance(batch, list) or any(
-                    not isinstance(item, dict) or item.get("name") != name for item in batch):
+            count = data.get("total_count")
+            if (not isinstance(batch, list) or type(count) is not int
+                    or count < 0 or count > 1000 or (total is not None and count != total)
+                    or any(not isinstance(item, dict) or item.get("name") != name
+                           or type(item.get("id")) is not int or item["id"] < 1
+                           for item in batch)):
                 raise RuntimeError("GitHub named artifact response is incomplete")
-            result.extend(batch)
-            if len(batch) < 100:
+            total = count
+            for item in batch:
+                if item["id"] in seen:
+                    raise RuntimeError("GitHub named artifact inventory contains duplicate IDs")
+                seen.add(item["id"])
+                result.append(item)
+            if len(result) == total:
                 self._artifact_cache[name] = result
                 return result
+            if len(result) > total or len(batch) < 100:
+                raise RuntimeError("GitHub named artifact inventory is truncated")
         raise RuntimeError("GitHub named artifact inventory exceeded the safe lookup limit")
 
     def receipts(self, *, workflow: str, job: str, fingerprint: str,
-                 matrix: dict, event: str, since: datetime) -> list[dict]:
-        """Find exact receipt names for attempts within the workflow freshness window."""
+                 matrix: dict, event: str, since: datetime,
+                 repository_id: int, check_name: str) -> list[dict]:
+        """Discover exact-input runs without scanning unrelated workflow history.
+
+        The immutable index is admission/discovery only, never a successful
+        verification receipt. It precedes verification effects and remains
+        available throughout GitHub's possible rerun and receipt lifetime.
+        """
+        name = index_name(workflow, job, fingerprint, matrix)
+        indexes = self.artifacts(name)
+        indexed_runs = {}
+        discovered_runs = set()
         maximum_attempt = 0
-        # The workflow run API provides actual attempt counts, including retries.
-        # An incomplete listing is not authority to ignore a newer failed attempt.
-        for page in range(1, 11):
-            data = self.get(f"actions/workflows/{workflow}/runs?" + urlencode({
-                # A run may be retried up to 30 days after creation.
-                "event": event, "created": ">=" + (since - timedelta(days=30)).isoformat(),
-                "per_page": 100, "page": page,
-            }))
-            batch = data.get("workflow_runs")
-            if not isinstance(batch, list) or any(
-                    not isinstance(run, dict) or type(run.get("run_attempt")) is not int
-                    or run["run_attempt"] < 1 for run in batch):
-                raise RuntimeError("GitHub workflow attempt inventory is incomplete")
-            maximum_attempt = max([maximum_attempt, *(run["run_attempt"] for run in batch)])
-            if len(batch) < 100:
-                break
-        else:
-            raise RuntimeError("GitHub workflow attempt inventory exceeded the safe lookup limit")
-        if maximum_attempt > 51:
-            raise RuntimeError("GitHub workflow attempt range exceeded the safe lookup limit")
+        for index in indexes:
+            pointer = index.get("workflow_run")
+            if not isinstance(pointer, dict) or type(pointer.get("id")) is not int:
+                raise RuntimeError("GitHub discovery index run identity is incomplete")
+            if (pointer.get("repository_id") != repository_id
+                    or pointer.get("head_repository_id") != repository_id):
+                continue  # Fork receipts are never trusted across runs.
+            created = _parse_utc(index.get("created_at"))
+            if created is None:
+                raise RuntimeError("GitHub discovery index creation time is invalid")
+            if created < since - timedelta(days=30):
+                continue  # Even the latest possible rerun receipt is stale.
+            run_id = pointer["id"]
+            validate_discovery_index(index, name=name, run_id=run_id,
+                                     repository_id=repository_id,
+                                     head_repository_id=repository_id)
+            if run_id in discovered_runs:
+                raise RuntimeError("GitHub discovery index is ambiguous for one workflow run")
+            discovered_runs.add(run_id)
+            run = self.get(f"actions/runs/{run_id}")
+            path = run.get("path")
+            head = run.get("head_repository")
+            attempt = run.get("run_attempt")
+            if (run.get("id") != run_id or not isinstance(path, str)
+                    or not any(path == prefix or path.startswith(prefix + "@")
+                               for prefix in (workflow, f".github/workflows/{workflow}"))
+                    or not isinstance(head, dict) or head.get("id") != repository_id
+                    or type(attempt) is not int or not 1 <= attempt <= MAX_RUN_ATTEMPT):
+                raise RuntimeError("GitHub discovery index workflow identity is invalid")
+            if run.get("event") != event:
+                continue
+            if run.get("status") != "completed":
+                raise RuntimeError("matching indexed workflow attempt is still incomplete")
+            indexed_runs[run_id] = run
+            maximum_attempt = max(maximum_attempt, attempt)
         receipts = []
+        admitted_attempts = set()
+        newest_attempt = since
         for attempt in range(1, maximum_attempt + 1):
             for kind in ("attempt", "success"):
-                receipts.extend(self.artifacts(
+                artifact_identities = self.artifacts(
                     artifact_name(kind, workflow, job, fingerprint, matrix, attempt)
-                ))
+                )
+                for artifact in artifact_identities:
+                    pointer = artifact.get("workflow_run")
+                    if not isinstance(pointer, dict) or type(pointer.get("id")) is not int:
+                        raise RuntimeError("GitHub receipt run identity is incomplete")
+                    if pointer["id"] in indexed_runs:
+                        receipts.append(artifact)
+                        if kind == "attempt" and artifact.get("expired") is False:
+                            created = _parse_utc(artifact.get("created_at"))
+                            if created is None:
+                                raise RuntimeError("GitHub attempt receipt creation time is invalid")
+                            if created >= since:
+                                admitted_attempts.add((pointer["id"], attempt))
+                                newest_attempt = max(newest_attempt, created)
+                    elif pointer["id"] in discovered_runs:
+                        continue
+                    elif (pointer.get("repository_id") == repository_id
+                          and pointer.get("head_repository_id") == repository_id
+                          and artifact.get("expired") is False
+                          and (_parse_utc(artifact.get("created_at")) or since) >= since):
+                        # Receipt without the new pre-execution admission index
+                        # cannot authenticate a later outcome. Do not silently
+                        # accept an older matching success from another run.
+                        raise RuntimeError("unindexed matching receipt prevents safe reuse")
+        for run_id, run in indexed_runs.items():
+            candidate = run["run_attempt"]
+            if (run_id, candidate) in admitted_attempts:
+                continue
+            # A later rerun may have touched unrelated jobs. Find the actual
+            # latest execution of this registered lane and reject a newer
+            # missing attempt receipt, even when a prior success exists.
+            found = False
+            while candidate >= 1:
+                inventory = self.get(f"actions/runs/{run_id}/attempts/{candidate}/jobs?per_page=100")
+                jobs = inventory.get("jobs")
+                if (not isinstance(jobs, list) or type(inventory.get("total_count")) is not int
+                        or len(jobs) != inventory["total_count"]):
+                    raise RuntimeError("GitHub indexed job inventory is incomplete")
+                matches = [item for item in jobs if item.get("name") == check_name]
+                if not matches:
+                    candidate -= 1
+                    continue
+                if len(matches) != 1:
+                    raise RuntimeError("GitHub indexed job identity is ambiguous")
+                latest = matches[0]
+                resolved = latest.get("run_attempt", candidate)
+                if type(resolved) is not int or not 1 <= resolved <= candidate:
+                    raise RuntimeError("GitHub indexed job attempt is invalid")
+                if (run_id, resolved) not in admitted_attempts:
+                    actual = (_parse_utc(latest.get("completed_at"))
+                              or _parse_utc(latest.get("started_at"))
+                              or _parse_utc(run.get("updated_at")))
+                    if actual is None or actual >= newest_attempt:
+                        raise RuntimeError("newest indexed job lacks an immutable attempt receipt")
+                found = True
+                break
+            if not found:
+                raise RuntimeError("GitHub discovery index has no authenticated registered job")
         return receipts
 
     def output_artifacts(self, outputs: dict) -> list[dict]:
@@ -453,7 +603,8 @@ def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
     # Production lookup uses exact names and trusted workflow attempt counts.
     artifacts = api.receipts(
         workflow=workflow, job=job, fingerprint=input_fingerprint, matrix=matrix,
-        event=event, since=now - maximum_age,
+        event=event, since=now - maximum_age, repository_id=repository_id,
+        check_name=check_name,
     ) if hasattr(api, "receipts") else api.artifacts()
     artifacts_by_name: dict[str, list[dict]] = {}
     for candidate in artifacts:
@@ -479,26 +630,35 @@ def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
             continue
         candidates.append((created, artifact, attempt, run_pointer["id"]))
 
-    for created, artifact, attempt, run_id in sorted(candidates, reverse=True, key=lambda row: row[0]):
+    candidates.sort(reverse=True, key=lambda row: row[0])
+    if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+        # Ambiguous newest attempt order is not evidence of a later pass.
+        return None
+    for created, artifact, attempt, run_id in candidates:
         success_name = artifact_name("success", workflow, job, input_fingerprint, matrix, attempt)
-        success_artifact = next((candidate for candidate in artifacts_by_name.get(success_name, [])
-                                 if candidate.get("expired") is False
-                                 and isinstance(candidate.get("workflow_run"), dict)
-                                 and candidate["workflow_run"].get("id") == run_id
-                                 and type(candidate.get("id")) is int), None)
-        if success_artifact is None:
+        successful_receipts = [candidate for candidate in artifacts_by_name.get(success_name, [])
+                               if candidate.get("expired") is False
+                               and isinstance(candidate.get("workflow_run"), dict)
+                               and candidate["workflow_run"].get("id") == run_id
+                               and candidate["workflow_run"].get("repository_id") == repository_id
+                               and candidate["workflow_run"].get("head_repository_id") == repository_id
+                               and type(candidate.get("id")) is int]
+        if len(successful_receipts) != 1:
             return None
+        success_artifact = successful_receipts[0]
         try:
             run = api.get(f"actions/runs/{run_id}/attempts/{attempt}")
-            jobs = api.get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100").get("jobs")
+            inventory = api.get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+            jobs = inventory.get("jobs")
         except (RuntimeError, AttributeError, TypeError):
             return None
-        if not isinstance(jobs, list):
+        if (not isinstance(jobs, list) or type(inventory.get("total_count")) is not int
+                or len(jobs) != inventory["total_count"]):
             return None
         head_repository = run.get("head_repository")
         workflow_paths = (workflow, f".github/workflows/{workflow}")
         run_path = run.get("path")
-        if (run.get("status") != "completed" or run.get("event") != event
+        if (run.get("id") != run_id or run.get("status") != "completed" or run.get("event") != event
                 or not isinstance(run_path, str)
                 or not any(
                     run_path == candidate or run_path.startswith(candidate + "@")
@@ -513,7 +673,8 @@ def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
             return None
         matching = [candidate for candidate in jobs if candidate.get("name") == check_name]
         if (len(matching) != 1 or matching[0].get("status") != "completed"
-                or matching[0].get("conclusion") != "success"):
+                or matching[0].get("conclusion") != "success"
+                or matching[0].get("run_attempt", attempt) != attempt):
             return None
         return {
             "state": "success",
@@ -650,6 +811,8 @@ def decide(root: Path, *, workflow: str, job: str, matrix: dict,
     else:
         action = "execute"
         reason = current["reason"]
+    if action == "execute" and api_error is not None:
+        reason += "; evidence lookup unavailable: " + api_error
     found = candidates.get(full_id) if action == "reuse-candidate" else None
     return {
         "action": action,
@@ -718,6 +881,14 @@ def main(argv: list[str] | None = None) -> int:
     decide_parser.add_argument("--input-artifacts-json", default="{}")
     decide_parser.add_argument("--force-fresh", choices=("true", "false"), default="false")
 
+    index_parser = commands.add_parser("index")
+    index_parser.add_argument("--root", default=".")
+    index_parser.add_argument("--workflow", required=True)
+    index_parser.add_argument("--job", required=True)
+    index_parser.add_argument("--matrix-json", default="{}")
+    index_parser.add_argument("--input-fingerprint", required=True)
+    index_parser.add_argument("--expected-id", type=int)
+
     record_parser = commands.add_parser("record")
     record_parser.add_argument("--root", default=".")
     record_parser.add_argument("--kind", choices=("attempt", "success"), required=True)
@@ -759,6 +930,42 @@ def main(argv: list[str] | None = None) -> int:
         registry, full_id, instance, fingerprints = _registered_job(
             root, args.workflow, args.job, matrix,
         )
+        if args.command == "index":
+            event = os.environ.get("GITHUB_EVENT_NAME", "")
+            spec = instance["spec"]
+            if (event not in {"pull_request", "push"} or spec.get("reusable", True) is False
+                    or spec["selection"] not in {"impact", "always"}):
+                print("required=false")
+                return 0
+            env = os.environ
+            repository_id = int(env["GITHUB_REPOSITORY_ID"])
+            run_id = int(env["GITHUB_RUN_ID"])
+            payload = _load_json(env["GITHUB_EVENT_PATH"])
+            head_repo = payload.get("pull_request", {}).get("head", {}).get("repo", {})
+            head_repository_id = int(head_repo.get("id", repository_id))
+            name = index_name(args.workflow, args.job, args.input_fingerprint, matrix)
+            api = GitHubActionsApi(env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"])
+            # Artifact metadata can be briefly eventually consistent after
+            # upload; never proceed to the attempt receipt without proof.
+            retries = 5 if args.expected_id is not None else 1
+            present = False
+            for attempt in range(retries):
+                try:
+                    present = current_discovery_index(
+                        api, name=name, run_id=run_id, repository_id=repository_id,
+                        head_repository_id=head_repository_id, expected_id=args.expected_id,
+                    )
+                except RuntimeError:
+                    if attempt == retries - 1:
+                        raise
+                if present:
+                    break
+                if attempt + 1 < retries:
+                    time.sleep(2)
+            if args.expected_id is not None and not present:
+                raise RuntimeError("immutable discovery index upload is not confirmed")
+            print(f"required=true\npresent={str(present).lower()}\nindex_name={name}")
+            return 0
         if args.command == "cache-key":
             from ci_job_plan import build_inputs_fingerprint
 
