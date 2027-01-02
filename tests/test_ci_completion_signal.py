@@ -23,11 +23,14 @@ PR = {
 
 
 def event(name="Verify", conclusion="success", **fields):
+    paths = {
+        "Ubuntu local install rehearsal": ".github/workflows/ubuntu-local-install.yml",
+    }
     return {
         "action": "completed",
         "workflow_run": {
             "name": name,
-            "path": f".github/workflows/{name.lower()}.yml",
+            "path": paths.get(name, f".github/workflows/{name.lower()}.yml"),
             "status": "completed",
             "conclusion": conclusion,
             "event": "pull_request",
@@ -78,9 +81,15 @@ class SignalTests(unittest.TestCase):
         MODULE["send_signal"](call, payload, REPO, wait=lambda _: None)
         return writes
 
-    def test_ci_can_pass_without_a_path_filtered_audit(self):
+    def test_ci_verdict_requires_audit_and_installation_checks(self):
         body, = self.send(event(), check_runs())
         self.assertEqual(body.splitlines()[0], f"<!-- rejentt-ci-signal:v1 {HEAD} passed -->")
+        checks = check_runs()
+        for required in ("audit", "rehearse-local-install"):
+            with self.subTest(required=required):
+                self.assertIsNone(MODULE["verdict"](
+                    [check for check in checks if check["name"] != required], HEAD,
+                ))
 
     def test_platform_scope_is_owned_by_aggregate_verify_gate(self):
         checks = check_runs()
@@ -149,6 +158,14 @@ class SignalTests(unittest.TestCase):
                 self.assertEqual(self.send(
                     payload, pr=pr, associated=[{"number": 9}], comments=existing,
                 ), [])
+
+    def test_installation_push_uses_its_exact_registered_workflow_path(self):
+        pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD,
+              "head": {"repo": {"id": REPO}, "sha": "b" * 40}}
+        payload = event("Ubuntu local install rehearsal", event="push", head_branch="main",
+                        id=202, run_attempt=1)
+        body, = self.send(payload, pr=pr, associated=[{"number": 9}])
+        self.assertIn("Ubuntu local install rehearsal passed", body)
 
     def test_post_merge_finds_new_or_duplicate_signal_beyond_five_pages(self):
         pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD}

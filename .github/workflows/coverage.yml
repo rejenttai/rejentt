@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 # Supersede only runs for the same PR; preserve every main push, schedule,
 # and manual run as independent verification evidence.
@@ -15,20 +15,39 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   coverage:
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'coverage-draft' || 'coverage' }}
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: coverage
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: llvm-tools-preview
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: coverage.yml
+          job: coverage
+          matrix-json: '{}'
+      - name: Validate reusable coverage evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: coverage.yml
+          job: coverage
+          token: ${{ github.token }}
       - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -36,8 +55,36 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-coverage-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
+      - name: Record coverage execution attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: coverage.yml
+          job: coverage
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Install pinned cargo-llvm-cov
+        if: steps.ci-evidence.outputs.action == 'execute'
         run: cargo install cargo-llvm-cov --version 0.9.2 --locked
       - name: Report line coverage
+        if: steps.ci-evidence.outputs.action == 'execute'
         run: cargo llvm-cov --all-targets --locked
+      - name: Record successful coverage evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: coverage.yml
+          job: coverage
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report coverage verification state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Coverage verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"

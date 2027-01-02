@@ -594,6 +594,24 @@ class StatusRow:
         while index < len(data):
             byte = data[index]
             if byte == 27:
+                if index + 1 >= len(data):
+                    self.pending = data[index:]
+                    return
+                if data[index + 1] in (ord("]"), ord("P"), ord("^"), ord("_")):
+                    bell = data.find(b"\x07", index + 2)
+                    string_terminator = data.find(b"\x1b\\", index + 2)
+                    terminators = [value for value in (bell, string_terminator) if value >= 0]
+                    if not terminators:
+                        self.pending = data[index:]
+                        if len(self.pending) > 65536:
+                            raise RuntimeError("unexpected terminal string control volume")
+                        return
+                    end = min(terminators)
+                    index = end + (1 if end == bell else 2)
+                    continue
+                if data[index + 1] not in b"[":
+                    index += 2
+                    continue
                 match = self.escape.match(data, index)
                 if not match:
                     # A terminal read may end in the middle of a CSI.

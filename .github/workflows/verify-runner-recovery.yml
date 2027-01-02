@@ -113,17 +113,19 @@ jobs:
                     $numbers[0:13] == [range(1; 14)]) and
                   ([.steps[] | [.name, .conclusion]] == $expected);
                 if (.jobs | type == "array") and
-                   .total_count == (.jobs | length) and
-                   ((.total_count == 6) or (.total_count == 7 and one("verify-platforms (macos-15, false)"; "success"))) and
+                   .total_count == (.jobs | length) and .total_count > 0 and .total_count <= 100 and
                    (all(.jobs[]; .run_id == $run and (if has("run_attempt") then .run_attempt == 1 else true end) and .head_sha == $head and
                        (.id | type == "number") and .id > 0 and .id == (.id | floor))) and
                    ([.jobs[].id] | unique | length) == .total_count and
                    one("plan-platforms"; "success") and
                    one("First-party CONNECT / native Linux"; "skipped") and
                    one("verify-platforms (ubuntu-22.04, true)"; "success") and
+                   one("verify-platforms (macos-15, false)"; "success") and
                    one("verify-platforms (windows-latest, false)"; "success") and
+                   one("verify-scoped-network-native"; "success") and
                    one("verify"; "failure") and
-                   one("verify-windows-native-mxc"; "failure")
+                   one("verify-windows-native-mxc"; "failure") and
+                   (all(.jobs[]; if .name == "verify" or .name == "verify-windows-native-mxc" then true else .conclusion == "success" or .conclusion == "skipped" end))
                 then [.jobs[] | select(.name == "verify-windows-native-mxc" and timeout_steps) | .id] |
                   if length == 1 then .[0] else empty end
                 else empty end
@@ -136,24 +138,28 @@ jobs:
 
           # Preserve the existing isolated, unstarted macOS recovery policy.
           if [[ ! "$job" =~ ^[0-9]+$ ]]; then
-            job=$(jq -r '
+            job=$(jq -r --argjson run "$RUN_ID" --arg head "$head" '
             def one($name; $result):
               [.jobs[] | select(.name == $name and .status == "completed" and .conclusion == $result)] | length == 1;
-            # Accept the legacy full matrix or the new full matrix with a
-            # successful planner; a Linux-only run cannot enter this branch.
-            if ((.total_count == 4 and (.jobs | length) == 4) or
-                (.total_count == 5 and (.jobs | length) == 5 and
-                 one("plan-platforms"; "success"))) and
-               one("verify-platforms (ubuntu-22.04, true)"; "success") and
-               one("verify-platforms (windows-latest, false)"; "success") and
-               one("verify"; "failure")
+            # Only retry an isolated macOS runner-admission cancellation after
+            # every other required platform and native host check succeeded.
+            if (.jobs | type == "array") and
+               .total_count == (.jobs | length) and .total_count > 0 and .total_count <= 100 and
+               (all(.jobs[]; .run_id == $run and (if has("run_attempt") then .run_attempt == 1 else true end) and .head_sha == $head and
+                   (.id | type == "number") and .id > 0 and .id == (.id | floor))) and
+               ([.jobs[].id] | unique | length) == .total_count and
+               one("plan-platforms"; "success") and one("verify"; "failure") and
+               (all(.jobs[]; if .name == "verify" then true else
+                  ((.name | startswith("verify-platform-native (")) and
+                   .status == "completed" and .conclusion == "cancelled" and
+                   .runner_id == 0 and ((.steps // []) | length) == 0) or
+                  .conclusion == "success" or .conclusion == "skipped"
+                end))
             then
-              [.jobs[] | select(
-                (.name == "verify-platforms (macos-15, false)" or
-                 .name == "verify-platforms (macos-latest, false)") and
-                .status == "completed" and .conclusion == "cancelled" and
-                ((.steps // []) | length) == 0
-              ) | .id] | if length == 1 then .[0] else empty end
+              [.jobs[] | select(.name | startswith("verify-platform-native (")) |
+                select(.status == "completed" and .conclusion == "cancelled" and
+                       .runner_id == 0 and ((.steps // []) | length) == 0) | .id] |
+              if length == 1 then .[0] else empty end
             else empty end
           ' <<< "$jobs")
 

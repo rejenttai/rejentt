@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,76 @@ class PortableBuildPythonTest(unittest.TestCase):
         with patch.object(SMOKE.sys, "version_info", (3, 10, 0)):
             with self.assertRaisesRegex(SystemExit, "Binary bundle packaging requires Python 3.11 or newer"):
                 SMOKE.main()
+
+
+class HostedNoticePreparationTest(unittest.TestCase):
+    def test_local_smoke_does_not_fetch_dependencies(self):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), \
+             patch.object(SMOKE.subprocess, "run") as fetch, \
+             patch.object(SMOKE.subprocess, "check_output") as host:
+            SMOKE.prepare_hosted_notice_cache("opentui", "a" * 40)
+        fetch.assert_not_called()
+        host.assert_not_called()
+
+    def test_hosted_notice_preparation_requires_exact_checkout(self):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_SHA": "b" * 40}), \
+             patch.object(SMOKE.subprocess, "run") as fetch:
+            with self.assertRaisesRegex(RuntimeError, "exact CI checkout"):
+                SMOKE.prepare_hosted_notice_cache("opentui", "a" * 40)
+        fetch.assert_not_called()
+
+    def test_each_native_target_fetches_only_the_exact_notice_manifests(self):
+        graph_specs = runpy.run_path(str(SCRIPT.parent / "bundle-rust-notices.py"))["graph_specs"]
+        for target in ("x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"):
+            for layout in ("opentui", "compatibility"):
+                with self.subTest(target=target, layout=layout), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    manifests = [root / "Cargo.toml"]
+                    if layout == "opentui":
+                        manifests.append(root / "examples/opentui-shell/Cargo.toml")
+                    for manifest in manifests:
+                        manifest.parent.mkdir(parents=True, exist_ok=True)
+                        manifest.write_text("", encoding="utf-8")
+                        manifest.with_name("Cargo.lock").write_bytes(b"locked fixture")
+                    events = []
+                    collector = {"graph_specs": graph_specs,
+                                 "locked_packages": lambda root, manifest: events.append(("verify", manifest))}
+                    with patch.object(SMOKE, "ROOT", root), patch.dict(
+                        os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_SHA": "a" * 40},
+                    ), patch.object(SMOKE.runpy, "run_path", return_value=collector), patch.object(
+                        SMOKE.subprocess, "check_output", return_value=f"host: {target}\n",
+                    ), patch.object(SMOKE.subprocess, "run", side_effect=lambda command, **kw:
+                                     events.append(("fetch", command))) as fetch:
+                        SMOKE.prepare_hosted_notice_cache(layout, "a" * 40)
+                    self.assertEqual(events[:len(manifests)],
+                                     [("verify", manifest) for manifest in manifests])
+                    self.assertEqual(fetch.call_count, len(manifests))
+                    for call, manifest in zip(fetch.call_args_list, manifests):
+                        self.assertEqual(call.args[0], [
+                            "cargo", "fetch", "--locked", "--target", target,
+                            "--manifest-path", str(manifest),
+                        ])
+                        self.assertTrue(call.kwargs["check"])
+                        self.assertEqual(manifest.with_name("Cargo.lock").read_bytes(), b"locked fixture")
+                    self.assertEqual(events[-len(manifests):],
+                                     [("verify", manifest) for manifest in manifests])
+
+    def test_fetch_cannot_mutate_committed_lock_or_continue_to_next_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "Cargo.lock"
+            lock.write_bytes(b"locked fixture")
+            graph = [("cli", "Cargo.toml", "rejentt", [])]
+            collector = {"graph_specs": lambda *_: graph, "locked_packages": lambda *_: None}
+            def mutate(*args, **kwargs):
+                lock.write_bytes(b"changed")
+            with patch.object(SMOKE, "ROOT", root), patch.dict(
+                os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_SHA": "a" * 40},
+            ), patch.object(SMOKE.runpy, "run_path", return_value=collector), patch.object(
+                SMOKE.subprocess, "check_output", return_value="host: x86_64-pc-windows-msvc\n",
+            ), patch.object(SMOKE.subprocess, "run", side_effect=mutate):
+                with self.assertRaisesRegex(RuntimeError, "changed Cargo.lock"):
+                    SMOKE.prepare_hosted_notice_cache("compatibility", "a" * 40)
 
 
 @unittest.skipUnless(shutil.which("cargo"), "requires Cargo to inspect workspace metadata")

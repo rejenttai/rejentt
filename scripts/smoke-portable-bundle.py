@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -29,6 +30,53 @@ def checkout_revision():
     if expected is not None and expected != revision:
         raise RuntimeError("source checkout revision does not match GITHUB_SHA")
     return revision
+
+
+def prepare_hosted_notice_cache(layout, revision):
+    """Hydrate locked sources when CI tests a transferred binary bundle.
+
+    A standalone producer and consumer need not share Cargo's downloaded
+    registry/git sources. Fetch only the committed locked inputs for the same
+    native target and manifests used by the offline notice collector. This
+    is preparation on authorized GitHub Actions checkouts, never compilation
+    or a network fallback inside packaging or the extracted executable.
+    Local smoke runs preserve their existing offline-only prerequisites.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    if os.environ.get("GITHUB_SHA") != revision:
+        raise RuntimeError("hosted notice preparation requires the exact CI checkout")
+    host = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True, timeout=15)
+    target = re.search(r"^host: ([\w-]+)$", host, re.M)
+    if not target or not any(part in target[1] for part in (
+        "-linux-", "-apple-darwin", "-windows-",
+    )):
+        raise RuntimeError("expected a native supported Rust notice target")
+    target = target[1]
+    collector = runpy.run_path(str(ROOT / "scripts/bundle-rust-notices.py"))
+    manifests = sorted({
+        ROOT / relative
+        for _, relative, _, _ in collector["graph_specs"](layout, target)
+    })
+    snapshots = {}
+    for manifest in manifests:
+        collector["locked_packages"](ROOT, manifest)
+        lock = manifest.with_name("Cargo.lock")
+        snapshots[lock] = lock.read_bytes()
+    for manifest in manifests:
+        subprocess.run(
+            ["cargo", "fetch", "--locked", "--target", target,
+             "--manifest-path", str(manifest)],
+            cwd=ROOT, check=True, timeout=240,
+        )
+        if any(lock.read_bytes() != original for lock, original in snapshots.items()):
+            raise RuntimeError("locked CI notice preparation changed Cargo.lock")
+    for manifest in manifests:
+        lock = manifest.with_name("Cargo.lock")
+        if lock.read_bytes() != snapshots[lock]:
+            raise RuntimeError("locked CI notice preparation changed Cargo.lock")
+        collector["locked_packages"](ROOT, manifest)
+    print("Prepared exact locked notice sources without compilation; notice collection remains offline")
 
 
 def version(binary, name, cwd):
@@ -296,13 +344,15 @@ def main():
         inputs.update({name: args.opentui_notices / Path(name).name for name in native_notices})
 
     revision = checkout_revision()
+    layout = "opentui" if args.opentui_notices else "compatibility"
+    prepare_hosted_notice_cache(layout, revision)
 
     with tempfile.TemporaryDirectory(prefix="rejentt-bundle-") as temporary:
         work = Path(temporary)
         rust_notices = work / "RUST-THIRD-PARTY.txt"
         subprocess.run(
             [sys.executable, str(ROOT / "scripts/bundle-rust-notices.py"),
-             "--layout", "opentui" if args.opentui_notices else "compatibility", "--output", str(rust_notices)],
+             "--layout", layout, "--output", str(rust_notices)],
             check=True, timeout=120,
         )
         inputs["notices/RUST-THIRD-PARTY.txt"] = rust_notices

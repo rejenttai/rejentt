@@ -61,19 +61,21 @@ Linux sandbox. See the [parity matrix](docs/codex-parity-matrix.md) for observed
 runner results and remaining coverage.
 
 The Verify workflow uses the exact tested PR merge tree against its base
-parent. Documentation-only changes skip Verify product runners. Non-authority
-CLI, provider and streaming changes retain TUI integration and preview checks
-while omitting unrelated release bundles. Shared execution, App Server,
-sandbox, dependency, workflow and unknown changes retain broader native and
-release checks. Cargo's local dependency graph is used conservatively; missing
-graph data widens verification. The independent checks retain their existing
-triggers. The shared workflow inventory requires new workflows to declare their
-responsibilities before Verify accepts the configuration. Main pushes retain broad post-merge Linux
-and Windows verification. The temporary macOS pause remains in effect for
-ordinary PR and main runs; full manual qualification includes macOS. The
-complete impact mapping and gate behavior are in the [CI verification
-strategy](.github/workflows/README.md). macOS support and native tests remain
-intact. At exact PR head
+parent. A shared workflow registry records job inputs, dependencies, runners,
+toolchains and matrix lanes; the existing planner uses that graph to select
+platform jobs and the evidence adapter verifies exact-input reuse. Unchanged
+work reuses evidence only when its successful job, artifact provenance, runner
+image and toolchain still match. Unknown or incomplete input classification
+widens verification. Non-draft source changes select Linux, macOS and Windows;
+documentation-only changes also admit reusable product jobs to validate prior
+evidence or execute if no compatible receipt exists. Dynamic native host
+qualification remains impact-selected. Audit, release packaging and
+installation retain verification for third-party license changes. The
+complete mapping, evidence rules and current validation limits are in the
+[CI verification strategy](.github/workflows/README.md). Draft PRs use the
+same impact-selected automatic checks as ready PRs. Release and native resource
+qualification retain their explicit authorization boundaries.
+At exact PR head
 `bea75104ea69a89504c91810554ad4cdad0ddd33`, full-platform run
 [`50746850868`](https://github.com/rejenttai/rejentt/actions/runs/50746850868)
 passed Linux, macOS and Windows native jobs after its first Windows attempt

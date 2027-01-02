@@ -30,12 +30,33 @@ class PathPlanTests(unittest.TestCase):
             (root / ".github/workflows/new.yml").write_text("name: new\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "unregistered/missing workflows"):
                 PLANNER.workflow_contract(root)
-            entries["new.yml"] = {"owner": "new component", "tier": "operational", "selection": "platforms"}
-            (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
+            entries["new.yml"] = {
+                "owner": "new component",
+                "tier": "operational",
+                "selection": "platforms",
+                "jobs": {
+                    "new": {
+                        "selection": "existing-trigger",
+                        "build_cache": "none",
+                        "inputs": ["**"],
+                        "depends_on": [],
+                        "inputs_from": [],
+                        "runner": "ubuntu-latest",
+                        "toolchain": "python3",
+                        "check_name": "new",
+                    }
+                },
+            }
+            new_workflow = root / ".github/workflows/new.yml"
+            new_workflow.write_text("name: new\njobs:\n  new:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+            manifest = json.loads((root / ".github/ci-workflows.json").read_text())
+            manifest["workflows"] = entries
+            (root / ".github/ci-workflows.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "invalid workflow selection"):
                 PLANNER.workflow_contract(root)
             entries["new.yml"]["selection"] = "existing-trigger"
-            (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
+            manifest["workflows"] = entries
+            (root / ".github/ci-workflows.json").write_text(json.dumps(manifest))
             self.assertIn("new.yml", PLANNER.workflow_contract(root))
 
     def test_native_resource_qualification_is_explicit_and_rejects_wrong_revision(self):
@@ -484,6 +505,35 @@ class PathPlanTests(unittest.TestCase):
         self.assertTrue(missing["fallback"])
         self.assertEqual(missing["scope"], "full")
 
+    def test_registered_non_verification_documentation_schedules_evidence_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self.git(repository, "init", "-q")
+            self.git(repository, "config", "user.name", "CI planner test")
+            self.git(repository, "config", "user.email", "ci-planner@example.invalid")
+            shutil.copytree(ROOT / ".github", repository / ".github")
+            self.git(repository, "add", ".github")
+            self.git(repository, "commit", "-qm", "base")
+            base = self.git(repository, "rev-parse", "HEAD").strip()
+            guide = repository / ".github/workflows/README.md"
+            guide.write_text(guide.read_text(encoding="utf-8") + "\nClarify the registry contract.\n", encoding="utf-8")
+            self.git(repository, "add", ".github/workflows/README.md")
+            self.git(repository, "commit", "-qm", "document registry behavior")
+            head = self.git(repository, "rev-parse", "HEAD").strip()
+            merge = self.merge_checkout(repository, base, head)
+            self.git(repository, "checkout", "-q", "--detach", merge)
+
+            plan = PLANNER.build_plan(
+                event="pull_request", base=base, head=head, repo_root=repository,
+            )
+
+        self.assertEqual(plan["scope"], "docs")
+        self.assertEqual(plan["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"])
+        self.assertTrue(plan["run_tui"])
+        self.assertTrue(plan["run_release"])
+        self.assertEqual(plan["registered_affected_jobs"], [])
+        self.assertFalse(plan["fallback"])
+
     def test_real_diff_includes_renamed_old_and_new_paths_and_deletions(self):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary)
@@ -549,15 +599,20 @@ class PathPlanTests(unittest.TestCase):
         self.assertEqual(plan["components"], ["sandbox"])
         self.assertTrue(plan["run_release"])
 
-    def test_draft_ready_push_and_manual_events_keep_distinct_evidence_scopes(self):
+    def test_draft_fails_closed_to_full_verification_without_revision_evidence(self):
         draft = PLANNER.build_plan(event="pull_request", draft=True)
-        self.assertEqual(draft["scope"], "draft-fast")
-        self.assertEqual(draft["platforms"], [])
-        self.assertFalse(draft["native_mxc"])
+        self.assertEqual(draft["scope"], "full")
+        self.assertEqual(
+            draft["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"]
+        )
+        self.assertTrue(draft["fallback"])
+        self.assertTrue(draft["native_mxc"])
 
         pushed = PLANNER.build_plan(event="push")
         self.assertEqual(pushed["scope"], "full")
-        self.assertEqual(pushed["platforms"], ["ubuntu-22.04", "windows-latest"])
+        self.assertEqual(
+            pushed["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"]
+        )
         self.assertTrue(pushed["run_release"])
 
         manual = PLANNER.build_plan(event="workflow_dispatch", full_platforms=True)
@@ -578,6 +633,24 @@ class PathPlanTests(unittest.TestCase):
             ["ubuntu-22.04", "macos-15", "windows-latest"],
         )
         self.assertEqual(resumed_macos["unverified_platforms"], [])
+
+    def test_shared_ci_planner_and_gate_sources_are_classified_as_ci(self):
+        paths = (
+            "scripts/plan-draft-ci.py",
+            "scripts/ci_job_plan.py",
+            "scripts/ci_evidence.py",
+            "scripts/check_verify_gate.py",
+            "scripts/check_ci_aggregate.py",
+            "scripts/check-ci-step-selection.py",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                plan = PLANNER.classify_paths([path])
+                self.assertEqual(plan["components"], ["ci"])
+                self.assertFalse(plan["fallback"])
+                self.assertEqual(plan["scope"], "full")
+                self.assertTrue(plan["native_mxc"])
+                self.assertTrue(plan["run_release"])
 
     def test_security_sensitive_changes_keep_native_and_release_qualification(self):
         policy = PLANNER.classify_paths(["src/tools/permission_policy.rs"])
@@ -621,6 +694,10 @@ class PathPlanTests(unittest.TestCase):
             ready = PLANNER.build_plan(
                 event="pull_request", base=base, head=first_head, repo_root=repository
             )
+            draft = PLANNER.build_plan(
+                event="pull_request", draft=True, base=base, head=first_head,
+                repo_root=repository,
+            )
 
             self.git(repository, "checkout", "-q", first_head)
             (repository / "src/cli.rs").write_text("second head\n", encoding="utf-8")
@@ -636,6 +713,9 @@ class PathPlanTests(unittest.TestCase):
         self.assertEqual(ready["scope"], "full")
         self.assertEqual(subsequent["scope"], "full")
         self.assertEqual(ready["matrix"], subsequent["matrix"])
+        for field in ("scope", "platforms", "matrix", "native_mxc", "run_tui", "run_release"):
+            with self.subTest(field=field):
+                self.assertEqual(draft[field], ready[field])
 
     @classmethod
     def merge_checkout(cls, repository, base, head):
@@ -652,6 +732,66 @@ class PathPlanTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         )
         return result.stdout.strip()
+
+
+
+class InstallJobContractTests(unittest.TestCase):
+    def test_install_workflow_keeps_independent_jobs_and_required_gate(self):
+        workflow = (ROOT / ".github/workflows/ubuntu-local-install.yml").read_text()
+        build, rest = workflow.split("  build-install-candidate:\n", 1)[1].split("  test-install-candidate:\n", 1)
+        install, gate = rest.split("  rehearse-local-install:\n", 1)
+        self.assertIn("scripts/build-opentui-bundle.sh", build)
+        self.assertIn("steps.upload.outputs.artifact-id", build)
+        self.assertNotIn("scripts/build-opentui-bundle.sh", install)
+        self.assertIn("needs.build-install-candidate.outputs.artifact_id", install)
+        self.assertIn("scripts/smoke-linux-binary-bundle.sh", install)
+        self.assertIn("needs: [build-install-candidate, test-install-candidate]", gate)
+        self.assertIn("if: always()", gate)
+        self.assertIn("CI_AGGREGATE_NEEDS_JSON: ${{ toJSON(needs) }}", gate)
+        self.assertIn("run: python3 -B scripts/check_ci_aggregate.py", gate)
+        self.assertIn("BUILD_RESULT: ${{ needs.build-install-candidate.result }}", gate)
+        self.assertIn("INSTALL_RESULT: ${{ needs.test-install-candidate.result }}", gate)
+
+    def test_actual_candidate_archive_restoration(self):
+        import io
+        import tarfile
+        import textwrap
+
+        workflow = (ROOT / ".github/workflows/ubuntu-local-install.yml").read_text()
+        restore = workflow.split("      - name: Verify candidate identity", 1)[1]
+        code = restore.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        code = textwrap.dedent(code)
+        for kind in ("regular", "traversal", "symlink", "duplicate"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                archive = root / "candidate.tar.gz"
+                with tarfile.open(archive, "w:gz") as output:
+                    item = tarfile.TarInfo("opentui-bundle/rejentt")
+                    item.mode = 0o755
+                    payload = b"synthetic fixture"
+                    item.size = len(payload)
+                    output.addfile(item, io.BytesIO(payload))
+                    if kind != "regular":
+                        invalid = tarfile.TarInfo(
+                            "opentui-bundle/../escape" if kind == "traversal"
+                            else "opentui-bundle/rejentt" if kind == "duplicate"
+                            else "opentui-bundle/link"
+                        )
+                        if kind == "symlink":
+                            invalid.type = tarfile.SYMTYPE
+                            invalid.linkname = "/etc/passwd"
+                        output.addfile(invalid)
+                result = subprocess.run(
+                    ["python3", "-c", code, str(archive), str(root)],
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode == 0, kind == "regular", result.stderr)
+                if kind == "regular":
+                    restored = root / "opentui-bundle/rejentt"
+                    self.assertEqual(restored.read_bytes(), payload)
+                    self.assertTrue(os.access(restored, os.X_OK))
+                else:
+                    self.assertFalse((root / "opentui-bundle").exists())
 
 
 if __name__ == "__main__":

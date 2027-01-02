@@ -2,7 +2,7 @@ name: OpenTUI no-video qualification
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, edited]
     paths:
       - '.github/workflows/opentui-no-video-qualification.yml'
       - 'scripts/qualify-opentui-no-video.py'
@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: opentui-no-video-pr-${{ github.event.pull_request.number }}
@@ -37,7 +38,7 @@ concurrency:
 jobs:
   native-candidate:
     # Evidence only. Do not publish a distribution or replace existing CI gates.
-    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +55,43 @@ jobs:
           python-version: '3.12'
       - name: Install the Product MSRV
         run: rustup toolchain install 1.94.1 --profile minimal
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
+      - name: Register this explicit native qualification attempt
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Restore compatible Cargo build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
+      - name: Record OpenTUI qualification attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Test the qualification helpers
         shell: bash
         run: |
@@ -120,3 +158,12 @@ jobs:
             --opentui-notices "$bundle/notices/opentui" --check-workspace-unavailable `
             --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record successful OpenTUI qualification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}

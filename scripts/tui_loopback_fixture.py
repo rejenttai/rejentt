@@ -11,6 +11,8 @@ _REQUEST_SECONDS = 5
 
 
 class OllamaFixture(HTTPServer):
+    # HTTPServer enables address reuse for these local synthetic test fixtures.
+
     def __init__(
         self,
         replies,

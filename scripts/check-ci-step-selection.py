@@ -1,48 +1,76 @@
 #!/usr/bin/env python3
-"""Fail when a planner-selected TUI or release check is skipped or missing."""
+"""Fail when a planner-selected TUI runtime or release check is skipped."""
 
 import json
 import os
 import sys
 
 
-def expected_steps(platform, *, run_tui, run_release, release_qualification):
-    if platform == "Linux":
-        return {
-            "tui_headless_cli_build": run_tui,
-            "tui_interactive_host": run_tui,
-            "linux_tui_runtime": run_tui,
-            "unix_release_bundle": run_release,
-            "linux_release_native_prepare": run_release,
-            "linux_release_native_fs": run_release,
-            "linux_release_native_network": run_release,
-            "linux_release_package_smoke": run_release,
-            "linux_system_bwrap": release_qualification,
-        }
-    if platform == "Windows":
-        return {
-            "tui_interactive_host": run_tui,
-            "windows_bundle_build": run_tui or run_release,
-            "windows_tui_preview": run_tui,
-            "windows_release_bundle": run_release,
-        }
-    if platform == "macOS":
-        return {
-            "tui_headless_cli_build": run_tui,
-            "tui_interactive_host": run_tui,
-            "unix_release_bundle": run_release,
-            "macos_release_package_smoke": run_release,
-            "macos_installed_sandbox": release_qualification,
-        }
-    return {"unsupported_runner": True}
+def expected_steps(platform, *, component, release_qualification):
+    if component == "tui-contract":
+        if platform in {"Linux", "Windows", "macOS"}:
+            return {"tui_dependency_boundary": True, "tui_interactive_host": True}
+    elif component == "tui-build":
+        if platform == "Linux":
+            return {"tui_headless_cli_build": True, "linux_tui_debug_bundle": True}
+        if platform == "Windows":
+            return {"windows_debug_bundle_build": True}
+    elif component == "tui":
+        if platform == "Linux":
+            return {
+                "restore_tui_debug_build": True,
+                "linux_tui_runtime": True,
+            }
+        if platform == "Windows":
+            return {
+                "restore_tui_debug_build": True,
+                "windows_tui_preview": True,
+            }
+        if platform == "macOS":
+            return {
+                "tui_headless_cli_build": True,
+            }
+    elif component == "release-build":
+        if platform == "Linux":
+            return {"unix_release_bundle": True, "linux_release_native_prepare": True}
+        if platform == "Windows":
+            return {"windows_release_bundle_build": True}
+        if platform == "macOS":
+            return {"unix_release_bundle": True}
+    elif component == "release":
+        if platform == "Linux":
+            return {
+                "restore_release_build": True,
+                "tui_dependency_boundary": True,
+                "linux_release_native_fs": True,
+                "linux_release_native_network": True,
+                "linux_release_package_smoke": True,
+                "linux_system_bwrap": release_qualification,
+            }
+        if platform == "Windows":
+            return {
+                "restore_release_build": True,
+                "tui_dependency_boundary": True,
+                "windows_release_bundle": True,
+            }
+        if platform == "macOS":
+            return {
+                "restore_release_build": True,
+                "tui_dependency_boundary": True,
+                "macos_release_package_smoke": True,
+                "macos_installed_sandbox": release_qualification,
+            }
+    return {"unsupported_runner_or_component": True}
 
 
-def validate(platform, *, run_tui, run_release, release_qualification, outcomes):
+def validate(platform, *, component, run_tui, run_release,
+             release_qualification, outcomes):
     failures = []
+    requested = run_tui if component in {"tui", "tui-build", "tui-contract"} else run_release if component in {"release", "release-build"} else False
+    if not requested:
+        return ["component is not selected by the planner"]
     for name, required in expected_steps(
-        platform,
-        run_tui=run_tui,
-        run_release=run_release,
+        platform, component=component,
         release_qualification=release_qualification,
     ).items():
         expected = "success" if required else "skipped"
@@ -56,6 +84,7 @@ def main():
     outcomes = json.loads(os.environ.get("STEP_OUTCOMES", "{}"))
     failures = validate(
         platform,
+        component=os.environ.get("CI_COMPONENT", ""),
         run_tui=os.environ.get("RUN_TUI") == "true",
         run_release=os.environ.get("RUN_RELEASE") == "true",
         release_qualification=os.environ.get("RELEASE_QUALIFICATION") == "true",
@@ -64,7 +93,7 @@ def main():
     if failures:
         print("Unexpected selected-check outcomes: " + ", ".join(failures), file=sys.stderr)
         return 1
-    print(f"Selected CI steps match the plan on {platform}.")
+    print(f"Selected CI steps match the plan on {platform} ({os.environ.get('CI_COMPONENT')}).")
     return 0
 
 

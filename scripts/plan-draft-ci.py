@@ -10,6 +10,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ci_job_plan import _matrix_suffix, input_matches, load_registry, plan_jobs
+
 
 DOCS = {"README.md", "CONTRIBUTING.md", "DEVELOPMENT.md"}
 LINUX_PATHS = (
@@ -153,6 +156,10 @@ def _component(path: str) -> tuple[str, str | None] | None:
     if path in {
         "scripts/plan-draft-ci.py",
         "scripts/check-ci-step-selection.py",
+        "scripts/ci_job_plan.py",
+        "scripts/ci_evidence.py",
+        "scripts/check_verify_gate.py",
+        "scripts/check_ci_aggregate.py",
         "tests/test_ci_impact_plan.py",
         "tests/test_verify_platform_plan.py",
         "tests/test_ci_completion_signal.py",
@@ -203,6 +210,8 @@ def classify_paths(paths):
         scope, selected_platforms = "linux-only", ["ubuntu-22.04"]
     elif platform_only and platforms == {"windows"}:
         scope, selected_platforms = "windows-only", ["windows-latest"]
+    elif platform_only and platforms == {"macos"}:
+        scope, selected_platforms = "macos-only", ["macos-15"]
     else:
         if len(code_components) == 1 and not code_components.intersection(
             {"dependencies", "ci", "sandbox"}
@@ -230,8 +239,6 @@ def classify_paths(paths):
         for path in paths
     )
     run_release = bool(components.intersection({"sandbox", "app-server", "dependencies", "tui", "ci"}))
-    if "macos" in platforms:
-        selected_platforms = ["ubuntu-22.04", "windows-latest"]
     # Full means full coverage, not an ambiguous label for partial flags.
     # The current macOS pause remains represented separately.
     if scope == "full":
@@ -256,6 +263,7 @@ def full_plan(reason: str) -> dict:
         "components": ["unknown"],
         "platforms": ["ubuntu-22.04", "windows-latest"],
         "native_mxc": True,
+        "scoped_network_required": True,
         "run_tui": True,
         "run_release": True,
         "unverified_platforms": ["macos"],
@@ -376,12 +384,44 @@ def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) ->
         return full_plan("required Git history or diff is unavailable")
     if paths is None:
         return full_plan("Git reported an unsupported or malformed change status")
-    plan = classify_paths(paths)
+    classification_paths = paths
+    registry = None
+    if paths:
+        try:
+            registry = load_registry(repo_root)
+        except FileNotFoundError:
+            # Small standalone fixtures exercise only the path classifier.
+            registry = None
+        except (OSError, ValueError, TypeError, KeyError):
+            return full_plan("shared workflow registry is unavailable")
+    if registry is not None:
+        non_verification = registry.get("non_verification_inputs", [])
+        classification_paths = [
+            path for path in paths
+            if not any(input_matches(pattern, path) for pattern in non_verification)
+        ]
+    if paths and not classification_paths:
+        plan = {
+            "scope": "docs",
+            "components": [],
+            "platforms": [],
+            "native_mxc": False,
+            "scoped_network_required": False,
+            "run_tui": False,
+            "run_release": False,
+            "unverified_platforms": [],
+            "fallback": False,
+            "reason": "registered non-verification inputs changed",
+        }
+    else:
+        plan = classify_paths(classification_paths)
+    plan["changed_paths"] = paths
     # Documentation and already comprehensive plans need no Cargo invocation.
     # The exact tested merge is used for metadata as well as Git evidence.
-    if not plan["fallback"] and plan["scope"] != "docs" and (repo_root / "Cargo.toml").is_file():
+    if (not plan["fallback"] and plan["scope"] != "docs"
+            and (repo_root / "Cargo.toml").is_file()):
         try:
-            plan["affected_cargo_packages"] = cargo_impact(repo_root, paths)
+            plan["affected_cargo_packages"] = cargo_impact(repo_root, classification_paths)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             plan = full_plan("Cargo metadata unavailable or ambiguous")
     return plan
@@ -390,77 +430,193 @@ def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) ->
 def build_plan(
     *, event: str, draft: bool = False, base: str | None = None,
     head: str | None = None, full_platforms: bool = False,
-    macos_paused: bool = True, repo_root: Path | None = None,
+    macos_paused: bool = False, repo_root: Path | None = None,
 ) -> dict:
-    """Apply draft, blocking, post-merge and manual qualification policy."""
-    if event == "pull_request" and draft:
-        return {
-            "scope": "draft-fast",
-            "components": [],
-            "platforms": [],
-            "matrix": [],
-            "native_mxc": False,
-            "run_tui": False,
-            "run_release": False,
-            "unverified_platforms": ["linux", "macos", "windows"],
-            "fallback": False,
-            "reason": "draft advisory checks only",
-            "release_qualification": False,
-        }
+    """Plan automatic PR and push verification without weakening Draft checks."""
+    registry = None
     if event == "pull_request":
         plan = plan_pull_request(base or "", head or "", repo_root=repo_root)
+        changed_paths = plan.pop("changed_paths", [])
+        registry_path = Path(repo_root or Path.cwd()) / ".github/ci-workflows.json"
+        if registry_path.is_file():
+            try:
+                registry = load_registry(repo_root or Path.cwd())
+                job_plan = plan_jobs(
+                    registry,
+                    changed_paths,
+                    fallback=plan["fallback"],
+                    planner_outputs={
+                        "run_tui": plan["run_tui"],
+                        "run_release": plan["run_release"],
+                    },
+                )
+                lane_platforms = {
+                    state["matrix"]["os"]
+                    for job_id, state in job_plan["jobs"].items()
+                    if job_id.startswith((
+                        "verify.yml::verify-platforms[",
+                        "verify.yml::verify-tui-runtime[",
+                        "verify.yml::verify-release-package[",
+                    ))
+                    and job_id in job_plan["affected_jobs"]
+                }
+                affected = set(job_plan["affected_jobs"])
+                native_job = registry["workflows"]["verify.yml"]["jobs"]["verify-platform-native"]
+                native_prefix = "verify.yml::verify-platform-native"
+                plan["native_platforms"] = [
+                    lane for lane in native_job["matrix_lanes"]
+                    if native_prefix + _matrix_suffix(lane) in affected
+                ]
+                verify_job = registry["workflows"]["verify.yml"]["jobs"]["verify-platforms"]
+                platform_order = [
+                    lane["os"] for lane in verify_job["matrix_lanes"]
+                ]
+                ordered = [platform for platform in platform_order if platform in lane_platforms]
+                plan["platforms"] = ordered
+                if plan["scope"] != "docs" and ordered:
+                    # The per-lane evidence action must be allowed to discover
+                    # missing or incompatible prior receipts. Without that
+                    # check an unaffected platform could be silently omitted.
+                    plan["platforms"] = [lane["os"] for lane in verify_job["matrix_lanes"]]
+                plan["registered_affected_jobs"] = job_plan["affected_jobs"]
+                plan["native_mxc"] = (
+                    "verify.yml::verify-windows-native-mxc" in affected
+                )
+                plan["scoped_network_required"] = (
+                    "verify.yml::verify-scoped-network-native" in affected
+                )
+                for output_key, job_id in (
+                    ("platform_tests", "verify-platform-tests"),
+                    ("app_server", "verify-app-server"),
+                    ("model_catalog", "verify-model-catalog"),
+                    ("integrity", "verify-integrity"),
+                ):
+                    job_prefix = f"verify.yml::{job_id}"
+                    job_selected = any(
+                        full_id == job_prefix or full_id.startswith(job_prefix + "[")
+                        for full_id in affected
+                    )
+                    job = registry["workflows"]["verify.yml"]["jobs"][job_id]
+                    plan[output_key] = (
+                        job["matrix_lanes"] if job_selected else []
+                    ) if "matrix_lanes" in job else job_selected
+                if plan["model_catalog"] and not plan["platforms"]:
+                    plan["scope"] = "model-catalog-only"
+                    plan["run_tui"] = False
+                    plan["run_release"] = False
+            except (OSError, ValueError, KeyError, TypeError):
+                plan = full_plan("shared workflow registry or job impact plan is unavailable")
     else:
         plan = full_plan("main push or manual verification")
 
+    # A reusable verification lane is not qualified merely because no declared
+    # input changed relative to main. It must authenticate a compatible receipt
+    # or execute. Schedule all ordinary reusable Verify lanes so the runner-side
+    # evidence service can make that decision; native host/manual gates retain
+    # their separate scope and admission policy.
+    if registry is not None:
+        verify_jobs = registry["workflows"]["verify.yml"]["jobs"]
+        plan["platforms"] = [lane["os"] for lane in verify_jobs["verify-platforms"]["matrix_lanes"]]
+        plan["run_tui"] = True
+        plan["run_release"] = True
+        for output_key, job_id in (
+            ("platform_tests", "verify-platform-tests"),
+            ("app_server", "verify-app-server"),
+            ("model_catalog", "verify-model-catalog"),
+            ("integrity", "verify-integrity"),
+        ):
+            spec = verify_jobs[job_id]
+            plan[output_key] = spec.get("matrix_lanes", True)
+
+    if "native_platforms" not in plan:
+        try:
+            registry = load_registry(repo_root or Path.cwd())
+            plan["native_platforms"] = registry["workflows"]["verify.yml"]["jobs"][
+                "verify-platform-native"
+            ]["matrix_lanes"]
+        except (OSError, ValueError, KeyError, TypeError):
+            plan["native_platforms"] = [
+                {"os": "ubuntu-22.04"},
+                {"os": "macos-15"},
+                {"os": "windows-latest"},
+            ]
+
+    plan.setdefault("scoped_network_required", False)
+
     is_manual_full = event == "workflow_dispatch" and full_platforms
-    if not macos_paused or is_manual_full:
+    has_registered_platform_plan = "registered_affected_jobs" in plan
+    if is_manual_full:
         if plan["scope"] != "docs":
             plan["platforms"] = ["ubuntu-22.04", "macos-15", "windows-latest"]
         plan["unverified_platforms"] = []
-    elif "macos" not in plan["unverified_platforms"]:
-        plan["unverified_platforms"] = ["macos"]
+    elif macos_paused:
+        macos_was_selected = "macos-15" in plan["platforms"]
+        plan["platforms"] = [
+            platform for platform in plan["platforms"] if platform != "macos-15"
+        ]
+        if macos_was_selected:
+            plan["unverified_platforms"] = ["macos"]
+        else:
+            plan["unverified_platforms"] = []
+    elif not has_registered_platform_plan:
+        if plan["scope"] != "docs":
+            plan["platforms"] = ["ubuntu-22.04", "macos-15", "windows-latest"]
+        plan["unverified_platforms"] = []
+    else:
+        plan["unverified_platforms"] = []
     if event != "pull_request":
         plan["run_tui"] = True
         plan["run_release"] = True
         plan["native_mxc"] = True
+        plan["scoped_network_required"] = True
     plan["matrix"] = [
         {"os": platform, "run_catalog": platform == "ubuntu-22.04"}
         for platform in plan["platforms"]
     ]
+    plan["native_platform_matrix"] = plan["native_platforms"] or [
+        {"os": "ubuntu-22.04"}
+    ]
+    if registry is not None:
+        debug_lanes = registry["workflows"]["verify.yml"]["jobs"]["build-tui-debug"]["matrix_lanes"]
+    else:
+        debug_lanes = [
+            {"os": "ubuntu-22.04", "run_catalog": True},
+            {"os": "windows-latest", "run_catalog": False},
+        ]
+    plan["tui_debug_matrix"] = [lane for lane in debug_lanes if lane in plan["matrix"]]
+    plan["native_platforms_required"] = bool(plan["native_platforms"])
+    if registry is None:
+        try:
+            registry = load_registry(repo_root or Path.cwd())
+        except (OSError, ValueError, KeyError, TypeError):
+            registry = None
+    for output_key, job_id in (
+        ("platform_tests", "verify-platform-tests"),
+        ("app_server", "verify-app-server"),
+    ):
+        if output_key not in plan:
+            if registry is not None:
+                lanes = registry["workflows"]["verify.yml"]["jobs"][job_id]["matrix_lanes"]
+            else:
+                lanes = [{"os": "ubuntu-22.04"}, {"os": "macos-15"}]
+                for lane in lanes:
+                    lane["run_catalog"] = lane["os"] == "ubuntu-22.04"
+                if job_id == "verify-app-server":
+                    lanes.append({"os": "windows-latest", "run_catalog": False})
+            plan[output_key] = lanes
+    plan["platform_tests_required"] = bool(plan["platform_tests"])
+    plan["app_server_required"] = bool(plan["app_server"])
+    plan.setdefault("model_catalog", True)
+    plan.setdefault("integrity", True)
+    plan["model_catalog_required"] = bool(plan["model_catalog"])
+    plan["integrity_required"] = bool(plan["integrity"])
     plan["release_qualification"] = event == "workflow_dispatch" and full_platforms
     return plan
 
 
 def workflow_contract(repo_root: Path) -> dict:
-    """Check the complete workflow inventory without changing any workflow trigger.
-
-    Future workflows must declare ownership and their verification or operational
-    responsibility. The inventory itself cannot grant privileges or run jobs.
-    """
-    manifest = json.loads((repo_root / ".github/ci-workflows.json").read_text(encoding="utf-8"))
-    if manifest.get("version") != 1 or not isinstance(manifest.get("workflows"), dict):
-        raise ValueError("invalid CI workflow contract")
-    entries = manifest["workflows"]
-    actual = {p.name for p in (repo_root / ".github/workflows").iterdir()
-              if p.suffix in {".yml", ".yaml"} and p.is_file()}
-    if actual != set(entries):
-        raise ValueError(f"unregistered/missing workflows: {sorted(actual ^ set(entries))}")
-    for name, entry in entries.items():
-        if not isinstance(entry, dict) or set(entry) != {"owner", "tier", "selection"}:
-            raise ValueError(f"invalid contract entry for {name}")
-        if not isinstance(entry["owner"], str) or not entry["owner"].strip():
-            raise ValueError(f"missing workflow owner: {name}")
-        if entry["tier"] == "verification":
-            allowed = {"platforms", "always", "existing-trigger"}
-        elif entry["tier"] in {"operational", "explicit"}:
-            allowed = {"existing-trigger"}
-        else:
-            raise ValueError(f"invalid workflow tier: {name}")
-        if entry["selection"] not in allowed:
-            raise ValueError(f"invalid workflow selection: {name}")
-    if entries.get("verify.yml", {}).get("selection") != "platforms":
-        raise ValueError("the existing Verify impact gate must remain registered")
-    return entries
+    """Validate complete workflow and job registration before selecting work."""
+    return load_registry(repo_root)["workflows"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -471,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head")
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--full-platforms", action="store_true")
-    parser.add_argument("--macos-paused", choices=("true", "false"), default="true")
+    parser.add_argument("--macos-paused", choices=("true", "false"), default="false")
     arguments = parser.parse_args(argv)
     entries = None
     if arguments.validate_contract:

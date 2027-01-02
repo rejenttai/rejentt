@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import re
 import select
 from statistics import median
 import threading
@@ -64,8 +65,132 @@ def marker(i):
     return f"settled-{hashlib.sha256(str(i).encode()).hexdigest()[:12]}"
 
 
+def screen_contains(screen, expected):
+    return any(expected in bytes(cells) for cells in screen.rows.values())
+
+
+TITLE_CONTROL = re.compile(rb"\x1b\](?:0|2);([^\x1b\x07]*)(?:\x07|\x1b\\)")
+WORKING_TITLE = "Rejentt · Working".encode()
+WORKED_NOTE = re.compile(rb"^\s*Worked for [0-9]+\.[0-9]s\s*$")
+
+
+def current_turn_ended(data):
+    """A complete current-turn Working → Idle title transition.
+
+    The runtime-owned optional title changes to Idle only after the current
+    worker finishes. Decode complete OSC controls from *this submission's*
+    retained bytes; a prior title or a split control cannot be a settlement.
+    """
+    working = ended = False
+    for title in TITLE_CONTROL.finditer(data):
+        text = title[1]
+        if text.endswith(WORKING_TITLE):
+            working, ended = True, False
+        elif text == b"Rejentt" and working:
+            ended = True
+    return ended
+
+
+def current_result_has_worked_note(screen, expected):
+    """Associate a worked note with the unique current result, not history.
+
+    Runtime chat appends the note after the verified result, with a blank
+    transcript row. Allow blank trailing rows, but never another intervening
+    nonblank message or a note above the current result.
+    """
+    for row, cells in sorted(screen.rows.items()):
+        if expected not in bytes(cells):
+            continue
+        for offset in range(1, 4):
+            following = screen.rows.get(row + offset)
+            if following is None:
+                break
+            text = bytes(following).strip()
+            if text:
+                if WORKED_NOTE.fullmatch(text):
+                    return True
+                break
+    return False
+
+
+def read_until_screen_state(fd, screen, predicate, description, timeout=12, data=None):
+    deadline = monotonic() + timeout
+    while not predicate():
+        left = deadline - monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            state = {row: bytes(cells).rstrip() for row, cells in screen.rows.items()}
+            raise RuntimeError(f"terminal screen did not show {description}: {state!r}")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            raise RuntimeError("PTY closed before expected screen text")
+        if data is not None:
+            data.extend(chunk)
+            if len(data) > 2 * 1024 * 1024:
+                raise RuntimeError("unexpected per-turn PTY output volume")
+        screen.feed(chunk)
+
+
+def read_screen_until(fd, screen, expected, timeout=12, data=None):
+    read_until_screen_state(fd, screen, lambda: screen_contains(screen, expected),
+                            repr(expected), timeout, data)
+
+
+def read_turn_settlement(fd, screen, expected, data, timeout=12):
+    # The screen may contain a worked note from any earlier conversation
+    # turn, or the current provisional body. Neither alone is sufficient.
+    # Require fresh runtime-owned settlement of this submission AND the note
+    # associated with the current unique result in reconstructed cells.
+    read_until_screen_state(
+        fd, screen,
+        lambda: current_turn_ended(data)
+        and current_result_has_worked_note(screen, expected),
+        f"settled result {expected!r} and current-turn Idle title",
+        timeout, data,
+    )
+
+
+def check_settlement_decoder(status_row):
+    """Deterministic preflight of the actual consumer's settlement contract."""
+    old, current = marker(0).encode(), marker(1).encode()
+    screen = status_row(140, rows=range(1, 45))
+    screen.feed(b"\x1b[2;1H" + old + b"\x1b[4;1HWorked for 0.2s")
+    screen.feed(b"\x1b[7;1H" + current)
+    if not screen_contains(screen, b"Worked for"):
+        raise RuntimeError("settlement regression fixture lost the earlier worked note")
+    if current_result_has_worked_note(screen, current):
+        raise RuntimeError("earlier worked note qualified a provisional current result")
+
+    working = b"\x1b]0;" + "⠋ Rejentt · Working".encode() + b"\x07"
+    idle = b"\x1b]2;Rejentt\x1b\\"
+    for data in (b"", idle, idle + working, working + idle[:-1]):
+        if current_turn_ended(data):
+            raise RuntimeError("absent, prior, or partial terminal title qualified settlement")
+    data = bytearray(working + idle[:-1])
+    if current_turn_ended(data):
+        raise RuntimeError("split terminal control qualified before its terminator")
+    data.extend(idle[-1:])
+    if not current_turn_ended(data):
+        raise RuntimeError("complete fresh Working to Idle transition was not recognized")
+    if current_result_has_worked_note(screen, current):
+        raise RuntimeError("title completion alone qualified the current result")
+    if current_turn_ended(data + working):
+        raise RuntimeError("a following Working title did not revoke stale Idle settlement")
+
+    # Reconstruct an actual cursor-positioned patch; the renderer need not
+    # write the full literal "Worked for" in a single PTY read.
+    screen.feed(b"\x1b[9;1HWorked ")
+    screen.feed(b"\x1b[9;8Hfor 0.3s")
+    if not current_result_has_worked_note(screen, current):
+        raise RuntimeError("fresh adjacent worked note was not reconstructed")
+    if current_turn_ended(working):
+        raise RuntimeError("visible note without fresh Idle qualified settlement")
+    screen.feed(b"\x1b[8;1Hintervening nonblank row")
+    if current_result_has_worked_note(screen, current):
+        raise RuntimeError("worked note qualified a different intervening message")
+
+
 def check(binary, mode, turns, size, helpers):
-    native_terminal, read_until = helpers
+    native_terminal, read_until, status_row = helpers
     count = turns if mode in ("long", "scroll") else 1
     prefix = "native qualification line\n"
     payload = (prefix * (1 + size // len(prefix)))[:size] + "\n" if mode == "large" else ""
@@ -82,7 +207,8 @@ def check(binary, mode, turns, size, helpers):
             config.write_text('provider = "ollama"\nmodel = "fixture-model"\n')
             env = {"PATH": "/usr/bin:/bin", "HOME": str(home),
                    "XDG_CONFIG_HOME": str(home / ".config"), "REJENTT_CONFIG": str(config),
-                   "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+                   "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8",
+                   "REJENTT_TUI_TITLE_ANIMATION": "1"}
             if mode == "stream":
                 env["REJENTT_OLLAMA_STREAM"] = "1"
             # The fixture owns admission and runs in this process. Inherit its
@@ -91,7 +217,8 @@ def check(binary, mode, turns, size, helpers):
             start = monotonic()
             with native_terminal(str(binary), [], str(workspace), env, (provider.fileno(),)) as fd:
                 data = bytearray()
-                read_until(fd, data, b"fixture-model")
+                screen = status_row(140, rows=range(1, 45))
+                read_until(fd, data, b"fixture-model", screen=screen)
                 startup_ms = (monotonic() - start) * 1000
                 first_usage = cpu_rss()
                 if first_usage:
@@ -102,29 +229,32 @@ def check(binary, mode, turns, size, helpers):
                     provider.literal_goal = goal
                     data.clear()
                     os.write(fd, goal.encode())
-                    read_until(fd, data, goal.encode())
+                    read_until(fd, data, goal.encode(), screen=screen)
                     data.clear()
                     begin = monotonic()
                     os.write(fd, b"\r")
                     try:
                         if mode == "stream":
                             def observe_before_settlement():
-                                read_until(fd, data, marker(i).encode(), timeout=3)
-                                if b"Worked for" in data:
+                                nonlocal screen
+                                read_screen_until(
+                                    fd, screen, marker(i).encode(), timeout=3, data=data,
+                                )
+                                if (current_turn_ended(data)
+                                        or current_result_has_worked_note(screen, marker(i).encode())):
                                     raise RuntimeError("premature settlement")
                                 termios.tcsetwinsize(fd, (32, 90))
-                                data.clear()
+                                screen = status_row(90, rows=range(1, 33))
                             provider.after_stream_item = observe_before_settlement
                         provider.step(i + 1)
                         # Ordinary native turns can also display provisional output.
                         # Require authoritative settlement before the next submission.
-                        read_until(fd, data, b"Worked for")
-                        if mode != "stream" and marker(i).encode() not in data:
-                            read_until(fd, data, marker(i).encode())
+                        read_turn_settlement(fd, screen, marker(i).encode(), data)
                     except (AssertionError, RuntimeError) as cause:
                         raise RuntimeError(
                             f"{mode}: public result tail not verified on turn {i + 1}; "
-                            f"{provider.request_count} task requests accepted"
+                            f"{provider.request_count} task requests accepted; "
+                            f"{type(cause).__name__}: {cause}"
                         ) from cause
                     elapsed = (monotonic() - begin) * 1000
                     worst_latency = max(worst_latency, elapsed)
@@ -139,13 +269,14 @@ def check(binary, mode, turns, size, helpers):
                     # match uses fresh PTY output, never a cached startup frame.
                     # Settle before scrolling, then shrink to force many seams.
                     termios.tcsetwinsize(fd, (20, 92))
+                    screen = status_row(92, rows=range(1, 21))
                     draft = b"unsent-scroll-draft"
                     os.write(fd, draft)
-                    read_until(fd, bytearray(), draft)
+                    read_until(fd, bytearray(), draft, screen=screen)
                     for key, expected in ((b"\x1b[5~", marker(0)), (b"\x1b[6~", marker(count - 1))):
                         until = monotonic() + 20
                         frames = bytearray()
-                        while expected.encode() not in frames and monotonic() < until:
+                        while not screen_contains(screen, expected.encode()) and monotonic() < until:
                             os.write(fd, key)
                             # Render/flush one key at a time; no flood of key
                             # input while the terminal is applying new geometry.
@@ -156,8 +287,13 @@ def check(binary, mode, turns, size, helpers):
                                 frames.extend(chunk)
                                 if len(frames) > 2 * 1024 * 1024:
                                     raise RuntimeError("unexpected history traversal volume")
-                        if expected.encode() not in frames:
-                            raise RuntimeError("continuous scroll did not reach its expected row")
+                                screen.feed(chunk)
+                        if not screen_contains(screen, expected.encode()):
+                            raise RuntimeError(
+                                f"continuous scroll key {key.hex()} did not reach {expected}; "
+                                f"received {len(frames)} terminal bytes; "
+                                f"last frame bytes={bytes(frames[-256:]).hex()}"
+                            )
                 if provider.request_count != count:
                     raise AssertionError("provider request count differs from completed turns")
                 os.write(fd, b"\x03")
@@ -177,7 +313,7 @@ def check(binary, mode, turns, size, helpers):
 
 def follow(binary, helpers):
     """Continue past a finite capture's limits while a real reader is scrolled up."""
-    native_terminal, read_until = helpers
+    native_terminal, read_until, status_row = helpers
     with tempfile.TemporaryDirectory(prefix="rejentt-live-window-") as tmp:
         root = Path(tmp)
         workspace, home = root / "workspace", root / "home"
@@ -238,7 +374,6 @@ def follow(binary, helpers):
                 read_until(fd, live, b"LATEST-LIVE-TAIL")
                 # OpenTUI may reuse cells shared by the old/new headings.
                 # Reconcile cursor-positioned patches, not contiguous ANSI bytes.
-                status_row = runpy.run_path(str(Path(__file__).with_name("smoke-tui-pty.py")))["StatusRow"]
                 heading = status_row(140, rows=(1,))
                 for segment in (pinned, settled, live):
                     heading.feed(bytes(segment).replace("·".encode(), b"."))
@@ -264,17 +399,25 @@ def follow(binary, helpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="installed rejentt adjacent to its native TUI")
+    parser.add_argument("binary", type=Path, nargs="?", help="installed rejentt adjacent to its native TUI")
+    parser.add_argument("--self-test", action="store_true", help="run deterministic settlement decoder regressions only")
     parser.add_argument("--case", choices=("all", "long", "large", "stream", "follow", "scroll"), default="all")
     parser.add_argument("--turns", type=int, default=40)
     parser.add_argument("--size", type=int, default=18 * 1024, help="bytes before large-result sentinel")
     args = parser.parse_args()
+    if args.binary is None and not args.self_test:
+        parser.error("an installed rejentt binary is required unless --self-test is selected")
     if not 1 <= args.turns <= 128 or not 1 <= args.size <= 256 * 1024:
         parser.error("choose 1–128 turns and a 1–262144 byte fixture")
     if args.case == "scroll" and args.turns < 24:
         parser.error("scroll qualification requires at least 24 turns")
     module = runpy.run_path(str(Path(__file__).with_name("smoke-opentui-entrypoint.py")))
-    helpers = module["native_terminal"], module["read_until"]
+    pty_module = runpy.run_path(str(Path(__file__).with_name("smoke-tui-pty.py")))
+    helpers = module["native_terminal"], module["read_until"], pty_module["StatusRow"]
+    check_settlement_decoder(pty_module["StatusRow"])
+    if args.self_test:
+        print("PASS: current-turn settlement decoder regressions")
+        return 0
     cases = ("long", "large", "stream", "follow", "scroll") if args.case == "all" else (args.case,)
     results, passed = [], True
     for case in cases:

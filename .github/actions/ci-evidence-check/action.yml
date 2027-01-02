@@ -1,0 +1,155 @@
+name: Validate reusable CI evidence
+description: Authenticate prior job evidence, then confirm current input and runner compatibility
+inputs:
+  workflow:
+    description: Registered workflow filename
+    required: true
+  job:
+    description: Registered job identifier
+    required: true
+  matrix-json:
+    description: Exact matrix lane as JSON
+    required: false
+    default: '{}'
+  input-artifacts-json:
+    description: Exact immutable artifacts from declared prerequisite jobs
+    required: false
+    default: '{}'
+  force-fresh:
+    description: Explicit workflow qualification that must execute on this runner
+    required: false
+    default: 'false'
+  token:
+    description: Read-only GitHub token for Actions evidence lookup and download
+    required: true
+outputs:
+  action:
+    description: reused, unaffected, or execute when work must run
+    value: ${{ steps.validation.outputs.action || steps.no_candidate.outputs.action }}
+  input-fingerprint:
+    description: Complete registered input fingerprint for this job lane
+    value: ${{ steps.decide.outputs.input_fingerprint }}
+  output-artifacts:
+    description: Validated output artifact identities from compatible evidence
+    value: ${{ steps.validation.outputs.output_artifacts || '{}' }}
+  origin-run-id:
+    description: Source workflow run for validated reusable evidence
+    value: ${{ steps.decide.outputs.origin_run_id }}
+  origin-run-attempt:
+    description: Source workflow run attempt for validated reusable evidence
+    value: ${{ steps.decide.outputs.origin_run_attempt }}
+  reason:
+    description: Evidence reuse or execution reason
+    value: ${{ steps.validation.outputs.reason || steps.no_candidate.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - name: Plan this registered job and find trusted evidence
+      id: decide
+      shell: bash
+      env:
+        WORKFLOW_FILE: ${{ inputs.workflow }}
+        JOB_ID: ${{ inputs.job }}
+        MATRIX_JSON: ${{ inputs.matrix-json }}
+        INPUT_ARTIFACTS: ${{ inputs.input-artifacts-json }}
+        FORCE_FRESH: ${{ inputs.force-fresh }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        REPOSITORY_ID: ${{ github.repository_id }}
+      run: |
+        set -euo pipefail
+        decision=$(python3 -B scripts/ci_evidence.py decide \
+          --root . \
+          --workflow "$WORKFLOW_FILE" \
+          --job "$JOB_ID" \
+          --matrix-json "$MATRIX_JSON" \
+          --event "$GITHUB_EVENT_NAME" \
+          --event-path "$GITHUB_EVENT_PATH" \
+          --repository "$GITHUB_REPOSITORY" \
+          --repository-id "$REPOSITORY_ID" \
+          --input-artifacts-json "$INPUT_ARTIFACTS" --force-fresh "$FORCE_FRESH")
+        DECISION_JSON="$decision" python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+        import json
+        import os
+        decision = json.loads(os.environ["DECISION_JSON"])
+        for key in ("action", "reason", "input_fingerprint", "evidence_artifact_id",
+                    "origin_run_id", "origin_run_attempt", "origin_source_sha"):
+            value = decision.get(key)
+            print(f"{key}={'' if value is None else value}")
+        PYTHON
+
+    - name: Download the exact successful evidence receipt
+      id: download
+      if: steps.decide.outputs.action == 'reuse-candidate'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ steps.decide.outputs.evidence_artifact_id }}
+        run-id: ${{ steps.decide.outputs.origin_run_id }}
+        repository: ${{ github.repository }}
+        github-token: ${{ inputs.token }}
+        path: ${{ runner.temp }}/ci-evidence
+        merge-multiple: true
+
+    - name: Verify the receipt against this runner and exact job inputs
+      id: validation
+      if: steps.decide.outputs.action == 'reuse-candidate'
+      shell: bash
+      env:
+        WORKFLOW_FILE: ${{ inputs.workflow }}
+        JOB_ID: ${{ inputs.job }}
+        MATRIX_JSON: ${{ inputs.matrix-json }}
+        INPUT_ARTIFACTS: ${{ inputs.input-artifacts-json }}
+        INPUT_FINGERPRINT: ${{ steps.decide.outputs.input_fingerprint }}
+        ORIGIN_RUN_ID: ${{ steps.decide.outputs.origin_run_id }}
+        ORIGIN_RUN_ATTEMPT: ${{ steps.decide.outputs.origin_run_attempt }}
+        ORIGIN_SOURCE_SHA: ${{ steps.decide.outputs.origin_source_sha }}
+        REPOSITORY_ID: ${{ github.repository_id }}
+        REPOSITORY: ${{ github.repository }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        receipt="$RUNNER_TEMP/ci-evidence/ci-evidence.json"
+        if [[ '${{ steps.download.outcome }}' != success || ! -f "$receipt" ]]; then
+          echo 'action=execute' >> "$GITHUB_OUTPUT"
+          echo 'reason=evidence receipt was unavailable; verification will execute' >> "$GITHUB_OUTPUT"
+          echo 'output_artifacts={}' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if ! result=$(python3 -B scripts/ci_evidence.py verify \
+          --root . \
+          --workflow "$WORKFLOW_FILE" \
+          --job "$JOB_ID" \
+          --matrix-json "$MATRIX_JSON" \
+          --input-fingerprint "$INPUT_FINGERPRINT" \
+          --manifest "$receipt" \
+          --origin-run-id "$ORIGIN_RUN_ID" \
+          --origin-run-attempt "$ORIGIN_RUN_ATTEMPT" \
+          --origin-source-sha "$ORIGIN_SOURCE_SHA" \
+          --repository-id "$REPOSITORY_ID" \
+          --repository "$REPOSITORY" \
+          --token "$GITHUB_TOKEN" \
+          --input-artifacts-json "$INPUT_ARTIFACTS"); then
+          echo 'action=execute' >> "$GITHUB_OUTPUT"
+          echo 'reason=evidence receipt was malformed or incompatible; verification will execute' >> "$GITHUB_OUTPUT"
+          echo 'output_artifacts={}' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        RESULT_JSON="$result" python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+        import json
+        import os
+        result = json.loads(os.environ["RESULT_JSON"])
+        print("action=" + ("reused" if result.get("compatible") is True else "execute"))
+        print("reason=" + result.get("reason", "evidence receipt validation incomplete"))
+        print("output_artifacts=" + json.dumps(result.get("output_artifacts", {}), separators=(",", ":")))
+        PYTHON
+
+    - name: Mark missing or invalid evidence for execution
+      id: no_candidate
+      if: steps.decide.outputs.action != 'reuse-candidate'
+      shell: bash
+      env:
+        REASON: ${{ steps.decide.outputs.reason }}
+        ACTION: ${{ steps.decide.outputs.action }}
+      run: |
+        echo "action=$ACTION" >> "$GITHUB_OUTPUT"
+        echo "reason=$REASON" >> "$GITHUB_OUTPUT"

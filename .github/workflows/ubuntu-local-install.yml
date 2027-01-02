@@ -9,50 +9,36 @@ on:
         default: false
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - .github/workflows/ubuntu-local-install.yml
-      - Cargo.toml
-      - Cargo.lock
-      - crates/rejentt-bwrap/**
-      - crates/rejentt-sandbox/src/bubblewrap_runtime.rs
-      - scripts/install-local-linux.sh
-      - scripts/build-opentui-bundle.sh
-      - scripts/qualify-opentui-no-video.py
-      - scripts/stage_native_candidate.py
-      - scripts/opentui_no_video_notices.py
-      - scripts/opentui_notices.py
-      - vendor/opentui-no-video-0.9.19/**
-      - scripts/smoke-opentui-entrypoint.py
-      - scripts/benchmark-opentui-bundle.py
-      - scripts/compare-cargo-inventory.py
-      - scripts/tests/test_bundle_comparison.py
-      - examples/opentui-shell/**
-      - src/main.rs
-      - scripts/smoke-linux-binary-bundle.sh
-      - scripts/bundle-rust-notices.py
-      - scripts/prepare-bubblewrap-source.py
-      - scripts/smoke-installed-prefix.py
-      - scripts/verify-local-linux-bundle.py
-      - src/cli/task_history.rs
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rehearse-local-install:
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'rehearse-local-install-draft' || 'rehearse-local-install' }}
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+  build-install-candidate:
+    outputs:
+      artifact_id: ${{ steps.resolve.outputs.artifact_id }}
+      archive_sha: ${{ steps.resolve.outputs.archive_sha }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      environment_sha: ${{ steps.resolve.outputs.environment_sha }}
+      artifact_run_id: ${{ steps.resolve.outputs.artifact_run_id }}
+      artifact_run_attempt: ${{ steps.resolve.outputs.artifact_run_attempt }}
+      output_artifacts_json: ${{ steps.resolve.outputs.output_artifacts_json }}
+      verification_state: ${{ steps.ci-evidence.outputs.action }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -69,32 +55,60 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: ubuntu-local-install.yml
+          job: build-install-candidate
+          matrix-json: '{}'
+      - name: Validate reusable installation build evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: ubuntu-local-install.yml
+          job: build-install-candidate
+          token: ${{ github.token }}
+          force-fresh: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer) && 'true' || 'false' }}
+      - name: Restore compatible Cargo build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
+      - name: Record installation build attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: ubuntu-local-install.yml
+          job: build-install-candidate
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Build canonical release-profile binaries
+        if: steps.ci-evidence.outputs.action == 'execute'
         env:
-          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          REHEARSAL_SOURCE: ${{ github.sha }}
         run: |
           test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
           bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-bundle" release
-      - name: Rehearse verified local installation, prefix use, and uninstall
-        env:
-          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
-          REJENTT_SMOKE_INSTALL_LOCAL_PREFIX: '1'
-          REJENTT_MEASURE_PACKAGE: '1'
-        run: |
-          bundle="$RUNNER_TEMP/opentui-bundle"
-          export REJENTT_BWRAP_SHA256="$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)"
-          GITHUB_SHA="$REHEARSAL_SOURCE" bash scripts/smoke-linux-binary-bundle.sh "$bundle"
       - name: Check out the pinned stock OpenTUI baseline
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer)
+        if: steps.ci-evidence.outputs.action == 'execute' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint') || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: f8ee92f4712dc998aa552d45d8412830010099de
           path: opentui-stock-baseline
           persist-credentials: false
       - name: Compare stock and no-video release builds on the same runner
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer)
+        if: steps.ci-evidence.outputs.action == 'execute' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint') || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer))
         env:
-          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          REHEARSAL_SOURCE: ${{ github.sha }}
           STOCK_SOURCE: f8ee92f4712dc998aa552d45d8412830010099de
         run: |
           set -euo pipefail
@@ -108,3 +122,270 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p test_bundle_comparison.py
           python3 -u scripts/compare-cargo-inventory.py opentui-stock-baseline . \
             --target x86_64-unknown-linux-gnu
+      - name: Archive exact candidate for installation tests
+        id: archive
+        if: steps.ci-evidence.outputs.action == 'execute'
+        env:
+          REHEARSAL_SOURCE: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
+          tar -czf "$RUNNER_TEMP/install-candidate.tar.gz" -C "$RUNNER_TEMP" opentui-bundle
+          echo "sha=$(sha256sum "$RUNNER_TEMP/install-candidate.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "source=$REHEARSAL_SOURCE" >> "$GITHUB_OUTPUT"
+          echo "environment=$({ uname -m; cat /etc/os-release; getconf GNU_LIBC_VERSION; rustc --version --verbose; } | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload same-run installation candidate
+        id: upload
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-candidate.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+      - name: Resolve verified candidate artifact identity
+        id: resolve
+        shell: bash
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          REUSED_ARTIFACTS: ${{ steps.ci-evidence.outputs.output-artifacts }}
+          NEW_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          NEW_ARCHIVE_SHA: ${{ steps.archive.outputs.sha }}
+          NEW_SOURCE_SHA: ${{ steps.archive.outputs.source }}
+          NEW_ENVIRONMENT_SHA: ${{ steps.archive.outputs.environment }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          CURRENT_RUN_ATTEMPT: ${{ github.run_attempt }}
+          REUSED_RUN_ID: ${{ steps.ci-evidence.outputs.origin-run-id }}
+          REUSED_RUN_ATTEMPT: ${{ steps.ci-evidence.outputs.origin-run-attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          state = os.environ["EVIDENCE_STATE"]
+          if state == "reused":
+              outputs = json.loads(os.environ["REUSED_ARTIFACTS"])
+              item = outputs.get("install-candidate")
+              if not isinstance(item, dict):
+                  raise SystemExit("reused build evidence has no candidate artifact")
+              artifact_id = item.get("artifact_id")
+              archive_sha = item.get("archive_sha")
+              source_sha = item.get("source_sha")
+              environment_sha = item.get("environment_sha")
+              run_id = os.environ["REUSED_RUN_ID"]
+              run_attempt = os.environ["REUSED_RUN_ATTEMPT"]
+          elif state == "execute":
+              artifact_id = int(os.environ["NEW_ARTIFACT_ID"])
+              archive_sha = os.environ["NEW_ARCHIVE_SHA"]
+              source_sha = os.environ["NEW_SOURCE_SHA"]
+              environment_sha = os.environ["NEW_ENVIRONMENT_SHA"]
+              run_id = os.environ["CURRENT_RUN_ID"]
+              run_attempt = os.environ["CURRENT_RUN_ATTEMPT"]
+              outputs = {"install-candidate": {
+                  "artifact_id": artifact_id,
+                  "archive_sha": archive_sha,
+                  "source_sha": source_sha,
+                  "environment_sha": environment_sha,
+              }}
+          else:
+              raise SystemExit("evidence planner returned no valid state")
+          if (type(artifact_id) is not int or artifact_id < 1
+                  or not isinstance(archive_sha, str) or len(archive_sha) != 64
+                  or not isinstance(source_sha, str) or len(source_sha) != 40
+                  or not isinstance(environment_sha, str) or len(environment_sha) != 64):
+              raise SystemExit("candidate artifact provenance is incomplete")
+          values = {
+              "artifact_id": artifact_id,
+              "archive_sha": archive_sha,
+              "source_sha": source_sha,
+              "environment_sha": environment_sha,
+              "artifact_run_id": run_id,
+              "artifact_run_attempt": run_attempt,
+              "output_artifacts_json": json.dumps(outputs, separators=(",", ":")),
+          }
+          for key, value in values.items():
+              print(f"{key}={value}")
+          PYTHON
+      - name: Record successful installation build evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: ubuntu-local-install.yml
+          job: build-install-candidate
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+          output-artifacts-json: ${{ steps.resolve.outputs.output_artifacts_json }}
+      - name: Report installation build state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Installation build: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
+  test-install-candidate:
+    needs: build-install-candidate
+    outputs:
+      verification_state: ${{ steps.ci-evidence.outputs.action }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Report the Ubuntu runtime baseline
+        run: |
+          grep -E '^(ID|VERSION_ID)=' /etc/os-release
+          uname -m
+          getconf GNU_LIBC_VERSION
+      - name: Install bundled Bubblewrap build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: ubuntu-local-install.yml
+          job: test-install-candidate
+          matrix-json: '{}'
+      - name: Validate reusable installation test evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: ubuntu-local-install.yml
+          job: test-install-candidate
+          token: ${{ github.token }}
+          input-artifacts-json: ${{ needs.build-install-candidate.outputs.output_artifacts_json }}
+      - name: Restore compatible Cargo build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
+      - name: Record installation test attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: ubuntu-local-install.yml
+          job: test-install-candidate
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+          input-artifacts-json: ${{ needs.build-install-candidate.outputs.output_artifacts_json }}
+      - name: Fetch locked dependencies for offline source and notice verification
+        if: steps.ci-evidence.outputs.action == 'execute'
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path examples/opentui-shell/Cargo.toml
+      - name: Download this run's exact build artifact
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-install-candidate.outputs.artifact_id }}
+          run-id: ${{ needs.build-install-candidate.outputs.artifact_run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/install-candidate-transfer
+      - name: Verify candidate identity and restore executable permissions
+        if: steps.ci-evidence.outputs.action == 'execute'
+        env:
+          REHEARSAL_SOURCE: ${{ github.sha }}
+          BUILT_SOURCE: ${{ needs.build-install-candidate.outputs.source_sha }}
+          ARCHIVE_SHA: ${{ needs.build-install-candidate.outputs.archive_sha }}
+          BUILT_ENVIRONMENT: ${{ needs.build-install-candidate.outputs.environment_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
+          test "$BUILT_SOURCE" = "$REHEARSAL_SOURCE"
+          test "$BUILT_ENVIRONMENT" = "$({ uname -m; cat /etc/os-release; getconf GNU_LIBC_VERSION; rustc --version --verbose; } | sha256sum | cut -d' ' -f1)"
+          archive="$RUNNER_TEMP/install-candidate-transfer/install-candidate.tar.gz"
+          [[ "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
+          test "$(sha256sum "$archive" | cut -d' ' -f1)" = "$ARCHIVE_SHA"
+          test ! -e "$RUNNER_TEMP/opentui-bundle"
+          python3 - "$archive" "$RUNNER_TEMP" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import PurePosixPath
+
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              seen = set()
+              for member in archive.getmembers():
+                  path = PurePosixPath(member.name)
+                  if (not path.parts or path.parts[0] != "opentui-bundle"
+                          or ".." in path.parts or member.name in seen
+                          or not (member.isfile() or member.isdir())):
+                      raise ValueError("unexpected candidate archive member")
+                  seen.add(member.name)
+              archive.extractall(sys.argv[2], filter="data")
+          PY
+      - name: Rehearse verified local installation, prefix use, and uninstall
+        if: steps.ci-evidence.outputs.action == 'execute'
+        env:
+          REHEARSAL_SOURCE: ${{ github.sha }}
+          REJENTT_SMOKE_INSTALL_LOCAL_PREFIX: '1'
+          REJENTT_MEASURE_PACKAGE: '1'
+        run: |
+          bundle="$RUNNER_TEMP/opentui-bundle"
+          export REJENTT_BWRAP_SHA256="$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)"
+          GITHUB_SHA="$REHEARSAL_SOURCE" bash scripts/smoke-linux-binary-bundle.sh "$bundle"
+      - name: Record successful installation test evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: ubuntu-local-install.yml
+          job: test-install-candidate
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+          input-artifacts-json: ${{ needs.build-install-candidate.outputs.output_artifacts_json }}
+      - name: Report installation test state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Installation test: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
+  rehearse-local-install:
+    name: rehearse-local-install
+    if: always()
+    needs: [build-install-candidate, test-install-candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Require build and actual installation verification
+        env:
+          CI_AGGREGATE_WORKFLOW: ubuntu-local-install.yml
+          CI_AGGREGATE_JOB: rehearse-local-install
+          CI_AGGREGATE_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -B scripts/check_ci_aggregate.py
+      - name: Report build and installation evidence states
+        env:
+          BUILD_STATE: ${{ needs.build-install-candidate.outputs.verification_state }}
+          BUILD_RESULT: ${{ needs.build-install-candidate.result }}
+          INSTALL_STATE: ${{ needs.test-install-candidate.outputs.verification_state }}
+          INSTALL_RESULT: ${{ needs.test-install-candidate.result }}
+        run: |
+          printf 'Build: %s (%s)\nInstallation: %s (%s)\n' \
+            "$BUILD_STATE" "$BUILD_RESULT" "$INSTALL_STATE" "$INSTALL_RESULT" \
+            >> "$GITHUB_STEP_SUMMARY"

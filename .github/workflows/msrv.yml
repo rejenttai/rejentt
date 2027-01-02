@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 # Supersede only runs for the same PR; preserve every main push, schedule,
 # and manual run as independent verification evidence.
@@ -15,15 +15,23 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  msrv:
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'msrv-draft' || 'msrv' }}
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+  msrv-suites:
+    name: MSRV suite (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
     timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [all-targets, app-server, opentui, sandbox, docs]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
       - name: Read rust-version from Cargo.toml
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version = \"\(.*\)\"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
@@ -37,7 +45,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: msrv.yml
+          job: msrv-suites
+          matrix-json: ${{ toJSON(matrix) }}
+      - name: Validate reusable MSRV suite evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: msrv.yml
+          job: msrv-suites
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
       - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -45,16 +69,68 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-msrv-${{ steps.msrv.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
+      - name: Record MSRV suite execution attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: msrv.yml
+          job: msrv-suites
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Test all targets with the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute' && matrix.suite == 'all-targets'
         run: cargo test --all-targets --locked
       - name: Check the optional App Server binary and probe on the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute' && matrix.suite == 'app-server'
         run: cargo check --locked --no-default-features --features app-server-websocket --bin rejentt-app-server --example app_server_probe
       - name: Qualify the isolated OpenTUI native renderer on Linux
-        if: hashFiles('examples/opentui-shell/Cargo.toml') != ''
+        if: steps.ci-evidence.outputs.action == 'execute' && matrix.suite == 'opentui'
         timeout-minutes: 45
         run: bash scripts/check-opentui-shell.sh
       - name: Test Linux sandbox crate with the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute' && matrix.suite == 'sandbox'
         run: cargo test -p rejentt-sandbox --all-targets --locked
       - name: Test documentation examples with the minimum supported Rust version
+        if: steps.ci-evidence.outputs.action == 'execute' && matrix.suite == 'docs'
         run: cargo test --doc --locked
+      - name: Record successful MSRV suite evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: msrv.yml
+          job: msrv-suites
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report MSRV suite state
+        if: always()
+        env:
+          SUITE: ${{ matrix.suite }}
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "MSRV suite ${SUITE}: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
+  msrv:
+    name: msrv
+    if: always()
+    needs: [msrv-suites]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Require every selected MSRV suite
+        env:
+          CI_AGGREGATE_WORKFLOW: msrv.yml
+          CI_AGGREGATE_JOB: msrv
+          CI_AGGREGATE_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -B scripts/check_ci_aggregate.py

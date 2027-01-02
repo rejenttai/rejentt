@@ -47,36 +47,56 @@ class AggregateGateTests(unittest.TestCase):
         native_windows="success",
         native_required="true",
         scoped_network_native=None,
+        scoped_network_required=None,
         run_tui=None,
         run_release=None,
         release_qualification="false",
         unverified_platforms=None,
         selected_platforms=None,
         platform_matrix=None,
+        platform_tests_required=None,
+        platform_tests=None,
+        app_server_required=None,
+        app_server=None,
         connect_requested="false",
         connect="skipped",
+        tui_runtime=None,
+        release_package=None,
         event="pull_request",
         draft="false",
     ):
         shell = workflow_run("Require all selected platform checks to pass")
         if run_tui is None:
-            run_tui = "false" if scope in ("docs", "draft-fast") else "true"
+            run_tui = "true"
         if run_release is None:
-            run_release = "true" if scope in ("full", "linux-only", "windows-only", "app-server", "tui") else "false"
+            run_release = "true"
+        if tui_runtime is None:
+            tui_runtime = "success" if run_tui == "true" else "skipped"
+        if release_package is None:
+            release_package = "success" if run_release == "true" else "skipped"
         if unverified_platforms is None:
             unverified_platforms = (
-                '["linux","macos","windows"]' if scope == "draft-fast"
-                else '[]' if release_qualification == "true"
+                '[]' if release_qualification == "true" or event != "pull_request"
+                or scope in ("docs", "model-catalog-only", "linux-only", "windows-only")
                 else '["macos"]'
             )
         if selected_platforms is None:
-            selected = (
-                ["ubuntu-22.04", "macos-15", "windows-latest"]
-                if release_qualification == "true"
-                else ["ubuntu-22.04", "windows-latest"]
-                if platforms_required == "true"
-                else []
-            )
+            by_scope = {
+                "docs": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "model-catalog-only": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "linux-only": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "windows-only": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "macos-only": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "cli": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "providers": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "runtime": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "tui": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "app-server": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "full": ["ubuntu-22.04", "macos-15", "windows-latest"],
+            }
+            selected = by_scope.get(scope, [])
+            if unverified_platforms == '["macos"]':
+                selected = [platform for platform in selected if platform != "macos-15"]
         else:
             try:
                 selected = json.loads(selected_platforms)
@@ -92,12 +112,18 @@ class AggregateGateTests(unittest.TestCase):
                 else [{"os": "ubuntu-22.04", "run_catalog": False}]
             )
             platform_matrix = json.dumps({"include": entries})
+        if scoped_network_required is None:
+            scoped_network_required = "true" if scope in {"linux-only", "full"} else "false"
         if scoped_network_native is None:
-            scoped_network_native = (
-                "success"
-                if isinstance(selected, list) and "ubuntu-22.04" in selected
-                else "skipped"
-            )
+            scoped_network_native = "success" if scoped_network_required == "true" else "skipped"
+        if platform_tests_required is None:
+            platform_tests_required = "true"
+        if platform_tests is None:
+            platform_tests = "success" if platform_tests_required == "true" else "skipped"
+        if app_server_required is None:
+            app_server_required = "true"
+        if app_server is None:
+            app_server = "success" if app_server_required == "true" else "skipped"
         with tempfile.TemporaryDirectory() as temporary:
             summary = Path(temporary) / "summary"
             env = {
@@ -110,9 +136,16 @@ class AggregateGateTests(unittest.TestCase):
                 "PLATFORM_MATRIX": platform_matrix,
                 "PLATFORMS_REQUIRED": platforms_required,
                 "PLATFORM_RESULT": platform,
+                "TUI_RUNTIME_RESULT": tui_runtime,
+                "RELEASE_PACKAGE_RESULT": release_package,
+                "PLATFORM_TESTS_REQUIRED": platform_tests_required,
+                "PLATFORM_TESTS_RESULT": platform_tests,
+                "APP_SERVER_REQUIRED": app_server_required,
+                "APP_SERVER_RESULT": app_server,
                 "NATIVE_MXC_REQUIRED": native_required,
                 "NATIVE_WINDOWS_RESULT": native_windows,
                 "SCOPED_NETWORK_NATIVE_RESULT": scoped_network_native,
+                "SCOPED_NETWORK_REQUIRED": scoped_network_required,
                 "RUN_TUI": run_tui,
                 "RUN_RELEASE": run_release,
                 "RELEASE_QUALIFICATION": release_qualification,
@@ -134,37 +167,35 @@ class AggregateGateTests(unittest.TestCase):
                     self.gate(native_windows=state)[0] == 0, state == "success"
                 )
 
-    def test_documentation_only_plan_accepts_only_expected_skips(self):
-        code, summary = self.gate(
-            scope="docs",
-            platform="skipped",
-            platforms_required="false",
-            native_windows="skipped",
-            native_required="false",
-        )
-        self.assertEqual(code, 0)
-        self.assertIn("NOT_RUN", summary)
+    def test_selected_tui_and_release_jobs_must_succeed_independently(self):
+        for state in ("failure", "cancelled", "skipped", "pending", ""):
+            with self.subTest(state=state):
+                self.assertNotEqual(self.gate(tui_runtime=state)[0], 0)
+                self.assertNotEqual(self.gate(release_package=state)[0], 0)
+        docs = dict(scope="docs", native_windows="skipped", native_required="false",
+                    scoped_network_required="false", scoped_network_native="skipped")
+        self.assertEqual(self.gate(**docs)[0], 0)
+        self.assertNotEqual(self.gate(**docs, tui_runtime="skipped")[0], 0)
+        self.assertNotEqual(self.gate(**docs, release_package="skipped")[0], 0)
 
-        self.assertNotEqual(
-            self.gate(
-                scope="docs",
-                platform="success",
-                platforms_required="false",
-                native_windows="skipped",
-                native_required="false",
-            )[0],
-            0,
-        )
-        self.assertNotEqual(
-            self.gate(
-                scope="docs",
-                platform="skipped",
-                platforms_required="false",
-                native_windows="success",
-                native_required="false",
-            )[0],
-            0,
-        )
+    def test_selected_test_and_app_server_jobs_must_match_planner_requirements(self):
+        for field in ("platform_tests", "app_server"):
+            for result in ("failure", "cancelled", "skipped", "pending", ""):
+                with self.subTest(field=field, result=result):
+                    self.assertNotEqual(self.gate(**{field: result})[0], 0)
+            self.assertNotEqual(
+                self.gate(**{f"{field}_required": "false", field: "success"})[0], 0
+            )
+
+    def test_documentation_and_catalog_plans_require_reusable_evidence_results(self):
+        for scope in ("docs", "model-catalog-only"):
+            args = dict(scope=scope, native_windows="skipped", native_required="false",
+                        scoped_network_required="false", scoped_network_native="skipped")
+            code, summary = self.gate(**args)
+            self.assertEqual(code, 0)
+            self.assertNotEqual(self.gate(**args, platform="skipped",
+                                         platforms_required="false")[0], 0)
+            self.assertNotEqual(self.gate(**args, run_tui="false")[0], 0)
 
     def test_planner_failure_never_passes_even_if_jobs_succeed(self):
         for state in ("failure", "cancelled", "skipped", ""):
@@ -203,7 +234,7 @@ class AggregateGateTests(unittest.TestCase):
                     '["ubuntu-22.04","ubuntu-22.04"]', '["unknown"]', "not-json"):
             with self.subTest(raw=raw):
                 self.assertNotEqual(self.gate(**docs, selected_platforms=raw)[0], 0)
-        for scope in ("unknown", "full", "runtime", "providers", "cli", "tui", "app-server"):
+        for scope in ("unknown", "full", "runtime", "providers", "cli", "tui", "app-server", "macos-only"):
             with self.subTest(scope=scope):
                 self.assertNotEqual(self.gate(**{
                     **docs, "scope": scope, "run_tui": "false", "run_release": "false",
@@ -214,28 +245,32 @@ class AggregateGateTests(unittest.TestCase):
 
     def test_valid_scoped_gate_and_inconsistent_flags(self):
         cases = {
-            "linux-only": (["ubuntu-22.04"], False, True),
-            "windows-only": (["windows-latest"], True, True),
-            "cli": (["ubuntu-22.04", "windows-latest"], False, False),
-            "providers": (["ubuntu-22.04", "windows-latest"], False, False),
-            "runtime": (["ubuntu-22.04", "windows-latest"], False, False),
-            "tui": (["ubuntu-22.04", "windows-latest"], False, True),
-            "app-server": (["ubuntu-22.04", "windows-latest"], True, True),
-            "full": (["ubuntu-22.04", "windows-latest"], True, True),
+            "linux-only": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "true"),
+            "windows-only": (["ubuntu-22.04", "macos-15", "windows-latest"], True, True, [], "false"),
+            "macos-only": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "false"),
+            "cli": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "false"),
+            "providers": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "false"),
+            "runtime": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "false"),
+            "tui": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "false"),
+            "app-server": (["ubuntu-22.04", "macos-15", "windows-latest"], True, True, [], "false"),
+            "full": (["ubuntu-22.04", "macos-15", "windows-latest"], True, True, [], "true"),
         }
-        for scope, (platforms, native, release) in cases.items():
+        for scope, (platforms, native, release, unverified, scoped_network) in cases.items():
             args = dict(scope=scope, selected_platforms=json.dumps(platforms),
                         native_required=str(native).lower(), native_windows="success" if native else "skipped",
-                        run_release=str(release).lower())
+                        run_release=str(release).lower(),
+                        unverified_platforms=json.dumps(unverified),
+                        scoped_network_required=scoped_network,
+                        scoped_network_native="success" if scoped_network == "true" else "skipped")
             with self.subTest(scope=scope):
                 self.assertEqual(self.gate(**args)[0], 0)
                 self.assertNotEqual(self.gate(**{**args, "run_release": str(not release).lower()})[0], 0)
                 self.assertNotEqual(self.gate(**{**args, "run_tui": "false"})[0], 0)
+                # The registry gate separately validates the native input impact.
                 self.assertNotEqual(self.gate(**{**args, "native_required": str(not native).lower()})[0], 0)
                 self.assertNotEqual(self.gate(**{**args, "selected_platforms": '["unknown"]'})[0], 0)
                 self.assertEqual(self.gate(**{**args,
                     "selected_platforms": '["ubuntu-22.04","macos-15","windows-latest"]',
-                    "unverified_platforms": "[]",
                 })[0], 0)
 
     def test_requested_connect_requires_a_real_success(self):
@@ -337,6 +372,11 @@ class AggregateGateTests(unittest.TestCase):
             native_job,
         )
         self.assertIn("SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}", source)
+        self.assertIn("TUI_RUNTIME_RESULT: ${{ needs.verify-tui-runtime.result }}", source)
+        self.assertIn("RELEASE_PACKAGE_RESULT: ${{ needs.verify-release-package.result }}", source)
+        gate = source.split("  verify:\n", 1)[1].split("    runs-on:", 1)[0]
+        self.assertIn("verify-tui-runtime", gate)
+        self.assertIn("verify-release-package", gate)
 
     def test_scoped_network_native_linux_job_is_required_when_linux_is_selected(self):
         self.assertEqual(self.gate(scoped_network_native="success")[0], 0)
@@ -346,26 +386,43 @@ class AggregateGateTests(unittest.TestCase):
                     self.gate(scoped_network_native=result)[0], 0
                 )
 
-    def test_scoped_network_native_linux_job_is_skipped_when_linux_is_not_selected(self):
+    def test_scoped_network_native_linux_job_is_skipped_when_its_inputs_are_unaffected(self):
         code, _ = self.gate(
             scope="windows-only",
-            selected_platforms='["windows-latest"]',
+            selected_platforms='["ubuntu-22.04","macos-15","windows-latest"]',
+            scoped_network_required="false",
             scoped_network_native="skipped",
         )
         self.assertEqual(code, 0)
         self.assertNotEqual(
             self.gate(
                 scope="windows-only",
-                selected_platforms='["windows-latest"]',
+                selected_platforms='["ubuntu-22.04","macos-15","windows-latest"]',
+                scoped_network_required="false",
                 scoped_network_native="success",
             )[0],
             0,
         )
 
+    def test_scoped_network_native_job_uses_registry_impact_even_when_linux_is_selected(self):
+        self.assertEqual(self.gate(scoped_network_required="false", scoped_network_native="skipped")[0], 0)
+        self.assertNotEqual(self.gate(scoped_network_required="true", scoped_network_native="skipped")[0], 0)
+
+    def test_scoped_network_job_condition_uses_planner_registration_output(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("scoped_network_required: ${{ steps.plan.outputs.scoped_network_required }}", source)
+        native_job = source.split("  verify-scoped-network-native:\n", 1)[1].split(
+            "\n  verify-windows-native-mxc:\n", 1
+        )[0]
+        self.assertIn("needs.plan-platforms.outputs.scoped_network_required == 'true'", native_job)
+        self.assertNotIn("outputs.action != 'reused'", native_job)
+
     def test_required_verify_name_and_manual_release_name_remain_stable(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(source.splitlines()[0], "name: Verify")
-        self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
+        self.assertIn(
+            "types: [opened, synchronize, reopened, ready_for_review, edited]", source,
+        )
         self.assertIn(
             "name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual'",
             source,
@@ -374,39 +431,21 @@ class AggregateGateTests(unittest.TestCase):
         self.assertIn("macos-15", source)
         self.assertIn("github.event_name == 'pull_request' && 2 || 1", source)
 
-    def test_draft_gate_is_advisory_and_cannot_claim_full_checks(self):
+    def test_draft_runs_the_same_required_aggregate_check_as_ready_prs(self):
         code, summary = self.gate(
-            scope="draft-fast",
-            platform="skipped",
-            platforms_required="false",
-            native_windows="skipped",
-            native_required="false",
+            scope="full",
             event="pull_request",
             draft="true",
+            unverified_platforms="[]",
         )
         self.assertEqual(code, 0)
-        self.assertIn("NOT_RUN", summary)
-        for field, invalid in (
-            ("draft", "false"),
-            ("event", "workflow_dispatch"),
-            ("plan", "failure"),
-            ("platform", "success"),
-            ("native_windows", "success"),
-            ("platforms_required", "true"),
-            ("native_required", "true"),
-        ):
-            with self.subTest(field=field):
-                arguments = {
-                    "scope": "draft-fast",
-                    "platform": "skipped",
-                    "platforms_required": "false",
-                    "native_windows": "skipped",
-                    "native_required": "false",
-                    "event": "pull_request",
-                    "draft": "true",
-                }
-                arguments[field] = invalid
-                self.assertNotEqual(self.gate(**arguments)[0], 0)
+        self.assertNotIn("NOT_RUN", summary)
+        for state in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(state=state):
+                self.assertNotEqual(self.gate(
+                    scope="full", event="pull_request", draft="true",
+                    unverified_platforms="[]", platform=state,
+                )[0], 0)
 
     def test_expensive_steps_use_planner_outputs_and_fail_on_unexpected_skips(self):
         source = WORKFLOW.read_text(encoding="utf-8")
@@ -419,14 +458,15 @@ class AggregateGateTests(unittest.TestCase):
         spec.loader.exec_module(checker)
         failures = checker.validate(
             "Windows",
+            component="tui",
             run_tui=True,
             run_release=False,
             release_qualification=False,
             outcomes={
+                "tui_dependency_boundary": "success",
                 "tui_interactive_host": "success",
-                "windows_bundle_build": "success",
+                "restore_tui_debug_build": "success",
                 "windows_tui_preview": "skipped",
-                "windows_release_bundle": "skipped",
             },
         )
         self.assertEqual(failures, ["windows_tui_preview"])
@@ -438,35 +478,30 @@ class AggregateGateTests(unittest.TestCase):
         spec.loader.exec_module(checker)
 
         cases = (
-            ("Linux", True, True, False, {
-                "tui_headless_cli_build": "success", "tui_interactive_host": "success",
-                "linux_tui_runtime": "success", "linux_system_bwrap": "skipped"
-            }, [
-                "unix_release_bundle", "linux_release_native_prepare",
-                "linux_release_native_fs", "linux_release_native_network",
-                "linux_release_package_smoke",
-            ]),
-            ("Windows", False, False, False, {
-                "tui_interactive_host": "skipped", "windows_bundle_build": "skipped",
-                "windows_tui_preview": "skipped", "windows_release_bundle": "success"
-            }, ["windows_release_bundle"]),
-            ("Linux", False, True, True, {
-                "tui_headless_cli_build": "skipped", "tui_interactive_host": "skipped",
-                "linux_tui_runtime": "skipped", "unix_release_bundle": "success",
-                "linux_release_native_prepare": "success", "linux_release_native_fs": "cancelled",
+            ("Linux", "tui", True, False, False, {
+                "tui_dependency_boundary": "success", "restore_tui_debug_build": "success",
+                "tui_interactive_host": "success", "linux_tui_runtime": "success",
+            }, []),
+            ("Windows", "tui", True, False, False, {
+                "tui_dependency_boundary": "success", "tui_interactive_host": "success",
+                "restore_tui_debug_build": "success", "windows_tui_preview": "skipped",
+            }, ["windows_tui_preview"]),
+            ("Linux", "release", False, True, True, {
+                "tui_dependency_boundary": "success", "restore_release_build": "success",
+                "linux_release_native_fs": "cancelled",
                 "linux_release_native_network": "success", "linux_release_package_smoke": "success",
                 "linux_system_bwrap": "success",
             }, ["linux_release_native_fs"]),
-            ("macOS", True, True, True, {
-                "tui_headless_cli_build": "success", "tui_interactive_host": "success",
-                "unix_release_bundle": "success", "macos_release_package_smoke": "success",
-                "macos_installed_sandbox": "success",
+            ("macOS", "release", False, True, True, {
+                "tui_dependency_boundary": "success", "restore_release_build": "success",
+                "macos_release_package_smoke": "success", "macos_installed_sandbox": "success",
             }, []),
         )
-        for platform, run_tui, run_release, qualification, outcomes, expected in cases:
+        for platform, component, run_tui, run_release, qualification, outcomes, expected in cases:
             with self.subTest(platform=platform, outcomes=outcomes):
                 failures = checker.validate(
                     platform,
+                    component=component,
                     run_tui=run_tui,
                     run_release=run_release,
                     release_qualification=qualification,
@@ -474,22 +509,21 @@ class AggregateGateTests(unittest.TestCase):
                 )
                 self.assertCountEqual(failures, expected)
 
-    def test_deferred_workflows_keep_draft_names_and_ready_for_review_triggers(self):
+    def test_draft_runs_keep_required_check_names_and_automatic_triggers(self):
         workflows = WORKFLOW.parent
-        for filename, draft_name, required in (
-            ("msrv.yml", "msrv-draft", "msrv"),
-            ("coverage.yml", "coverage-draft", "coverage"),
-            ("codeql.yml", "codeql-draft", "Analyze (rust)"),
-            ("ubuntu-local-install.yml", "rehearse-local-install-draft", "rehearse-local-install"),
+        for filename, required in (
+            ("msrv.yml", "msrv"),
+            ("coverage.yml", "coverage"),
+            ("codeql.yml", "Analyze (rust)"),
+            ("ubuntu-local-install.yml", "rehearse-local-install"),
         ):
             with self.subTest(filename=filename):
                 source = (workflows / filename).read_text(encoding="utf-8")
-                self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
-                self.assertIn(f"'{draft_name}' || '{required}'", source)
                 self.assertIn(
-                    "if: github.event_name != 'pull_request' || !github.event.pull_request.draft",
-                    source,
+                    "types: [opened, synchronize, reopened, ready_for_review, edited]", source,
                 )
+                self.assertIn(f"name: {required}", source)
+                self.assertNotIn("!github.event.pull_request.draft", source)
 
     def test_workstream_benchmark_builds_only_the_audited_baseline(self):
         source = WORKFLOW.read_text(encoding="utf-8")
@@ -515,6 +549,21 @@ class AggregateGateTests(unittest.TestCase):
 
 
 class WorkflowPlannerTests(unittest.TestCase):
+    def test_platform_native_lane_builds_and_pins_bubblewrap_before_fixture_compile(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        native_job = source.split("  verify-platform-native:\n", 1)[1].split(
+            "\n  verify-tui-runtime:\n", 1
+        )[0]
+        build_helper = native_job.index(
+            "cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap"
+        )
+        pin_digest = native_job.index(
+            "printf 'REJENTT_BWRAP_SHA256=%s\\n' \"$bwrap_digest\" >> \"$GITHUB_ENV\""
+        )
+        compile_fixture = native_job.index("cargo test --locked --lib --no-run")
+        self.assertLess(build_helper, pin_digest)
+        self.assertLess(pin_digest, compile_fixture)
+
     def run_planner_step(
         self, repository, *, event, draft="false", full="false", base="", head="",
         measure_workstream=None, expected_error=None,
@@ -523,6 +572,7 @@ class WorkflowPlannerTests(unittest.TestCase):
         if not (repository / ".github/ci-workflows.json").exists():
             shutil.copytree(ROOT / ".github/workflows", repository / ".github/workflows", dirs_exist_ok=True)
             shutil.copy(ROOT / ".github/ci-workflows.json", repository / ".github/ci-workflows.json")
+        shutil.copy(ROOT / "scripts/ci_job_plan.py", repository / "scripts/ci_job_plan.py")
         output = repository / "github-output"
         summary = repository / "github-summary"
         environment = {
@@ -530,7 +580,7 @@ class WorkflowPlannerTests(unittest.TestCase):
             "GITHUB_EVENT_NAME": event,
             "GITHUB_OUTPUT": str(output),
             "GITHUB_STEP_SUMMARY": str(summary),
-            "MACOS_CI_PAUSED": "true",
+            "MACOS_CI_PAUSED": "false",
             "FULL_PLATFORMS": full,
             "MEASURE_PERFORMANCE": "false",
             "DRAFT_PR": draft,
@@ -619,12 +669,38 @@ class WorkflowPlannerTests(unittest.TestCase):
                     ]
                     self.assertEqual(json.loads(values["platforms"]), plan["platforms"])
                     self.assertEqual(matrix["include"], expected_matrix)
+                    native_matrix = json.loads(values["native_platform_matrix"])
+                    self.assertEqual(
+                        native_matrix["include"], plan["native_platform_matrix"]
+                    )
+                    self.assertEqual(
+                        values["native_platforms_required"] == "true",
+                        plan["native_platforms_required"],
+                    )
+                    for job, plan_key in (
+                        ("platform_tests", "platform_tests"),
+                        ("app_server", "app_server"),
+                    ):
+                        selected_lanes = plan[plan_key]
+                        matrix = json.loads(values[f"{job}_matrix"])
+                        expected_lanes = selected_lanes or [{"os": "ubuntu-22.04"}]
+                        self.assertEqual(matrix, {"include": expected_lanes})
+                        self.assertEqual(
+                            values[f"{job}_required"] == "true", bool(selected_lanes)
+                        )
+                    for job, plan_key in (
+                        ("model_catalog", "model_catalog"),
+                        ("integrity", "integrity"),
+                    ):
+                        self.assertEqual(
+                            values[f"{job}_required"] == "true", bool(plan[plan_key])
+                        )
                     expected = {
-                        "docs": (False, False, False, []),
-                        "cli": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
-                        "provider": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
-                        "app-server": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
-                        "workflow": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
+                        "docs": (True, False, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+                        "cli": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+                        "provider": (True, False, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+                        "app-server": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+                        "workflow": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
                     }[name]
                     self.assertEqual(
                         (
@@ -636,16 +712,37 @@ class WorkflowPlannerTests(unittest.TestCase):
                         expected,
                     )
                     self.assertEqual(
-                        values["run_tui"] == "true", name in {"cli", "provider", "app-server", "workflow"}
+                        values["run_tui"], "true"
                     )
                     if name == "docs":
                         self.assertIn("NOT_RUN", summary)
 
+            repository = root / "model-snapshot"
+            repository.mkdir()
+            (repository / "scripts").mkdir()
+            base, head = self.synthetic_pr(repository, "snapshots/models-dev/api.json")
+            values, _ = self.run_planner_step(
+                repository, event="pull_request", base=base, head=head
+            )
+            plan = json.loads(values["plan"])
+            self.assertEqual(plan["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"])
+            self.assertEqual(plan["scope"], "providers")
+            self.assertEqual(values["platforms_required"], "true")
+            self.assertEqual(values["model_catalog_required"], "true")
+            self.assertEqual(values["platform_tests_required"], "true")
+            self.assertEqual(values["app_server_required"], "true")
+            self.assertEqual(values["run_tui"], "true")
+            self.assertEqual(values["run_release"], "true")
+            self.assertEqual(values["native_mxc_required"], "true")
+
             for name, event, draft, full, expected_scope, expected_platforms in (
-                ("draft", "pull_request", "true", "false", "draft-fast", []),
+                (
+                    "draft", "pull_request", "true", "false", "full",
+                    ["ubuntu-22.04", "macos-15", "windows-latest"],
+                ),
                 (
                     "main", "push", "false", "false", "full",
-                    ["ubuntu-22.04", "windows-latest"],
+                    ["ubuntu-22.04", "macos-15", "windows-latest"],
                 ),
                 (
                     "manual", "workflow_dispatch", "false", "true", "full",
@@ -657,21 +754,28 @@ class WorkflowPlannerTests(unittest.TestCase):
                     repository.mkdir()
                     (repository / "scripts").mkdir()
                     shutil.copy(PLANNER_PATH, repository / "scripts/plan-draft-ci.py")
+                    shutil.copy(ROOT / "scripts/ci_job_plan.py", repository / "scripts/ci_job_plan.py")
                     values, summary = self.run_planner_step(
                         repository, event=event, draft=draft, full=full
                     )
                     plan = json.loads(values["plan"])
                     self.assertEqual(plan["scope"], expected_scope)
                     self.assertEqual(plan["platforms"], expected_platforms)
+                    for job in ("platform_tests", "app_server"):
+                        lanes = plan[job]
+                        self.assertTrue(all("run_catalog" in lane for lane in lanes))
+                        self.assertEqual(
+                            json.loads(values[f"{job}_matrix"])["include"], lanes
+                        )
                     self.assertEqual(
                         plan["release_qualification"], event == "workflow_dispatch"
                     )
                     self.assertEqual(
                         (plan["native_mxc"], plan["run_tui"], plan["run_release"]),
                         (
-                            event != "pull_request",
-                            event != "pull_request",
-                            event != "pull_request",
+                            event != "pull_request" or draft == "true",
+                            event != "pull_request" or draft == "true",
+                            event != "pull_request" or draft == "true",
                         ),
                     )
                     self.assertEqual(
@@ -682,10 +786,49 @@ class WorkflowPlannerTests(unittest.TestCase):
                         ),
                         (plan["native_mxc"], plan["run_tui"], plan["run_release"]),
                     )
-                    if name == "manual":
-                        self.assertNotIn("NOT_RUN", summary)
-                    else:
-                        self.assertIn("NOT_RUN", summary)
+                    self.assertNotIn("NOT_RUN", summary)
+
+    def test_registered_matrix_inputs_preflight_evidence_on_every_platform(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = (
+                ("windows", "src/tools/process/host/windows.rs", True, False, ["windows-latest"]),
+                ("macos", "crates/rejentt-sandbox/src/macos_exec.rs", False, False, ["macos-15"]),
+                ("linux", "crates/rejentt-sandbox/src/linux_exec.rs", False, True, ["ubuntu-22.04"]),
+                ("shared", "src/cli/task.rs", True, False, ["ubuntu-22.04", "macos-15", "windows-latest"]),
+            )
+            for name, changed_path, native_mxc, scoped_network, native_platforms in cases:
+                with self.subTest(path=changed_path):
+                    repository = root / name
+                    (repository / "scripts").mkdir(parents=True)
+                    shutil.copytree(ROOT / ".github", repository / ".github")
+                    shutil.copy(ROOT / "scripts/ci_job_plan.py", repository / "scripts/ci_job_plan.py")
+                    base, head = self.synthetic_pr(repository, changed_path)
+                    values, _ = self.run_planner_step(
+                        repository,
+                        event="pull_request",
+                        base=base,
+                        head=head,
+                    )
+                    plan = json.loads(values["plan"])
+                    self.assertEqual(
+                        plan["scope"],
+                        {"windows": "windows-only", "macos": "macos-only"}.get(name, plan["scope"]),
+                    )
+                    self.assertEqual(
+                        plan["platforms"],
+                        ["ubuntu-22.04", "macos-15", "windows-latest"],
+                    )
+                    self.assertEqual(plan["native_mxc"], native_mxc)
+                    self.assertEqual(plan["scoped_network_required"], scoped_network)
+                    self.assertEqual(
+                        [lane["os"] for lane in plan["native_platforms"]],
+                        native_platforms,
+                    )
+                    self.assertEqual(
+                        values["native_platforms_required"] == "true",
+                        bool(native_platforms),
+                    )
 
 
     def test_workstream_measurement_is_manual_full_only_and_defaults_off(self):
@@ -694,7 +837,7 @@ class WorkflowPlannerTests(unittest.TestCase):
             (repository / "scripts").mkdir()
             base, head = self.synthetic_pr(repository, "src/brain/providers.rs")
             cases = (
-                ("pull_request", "true", "false", "draft-fast"),
+                ("pull_request", "true", "false", "providers"),
                 ("pull_request", "false", "false", "providers"),
                 ("push", "false", "false", "full"),
                 ("workflow_dispatch", "false", "true", "full"),
@@ -774,7 +917,9 @@ class RunnerRecoveryTests(unittest.TestCase):
                 ("plan-platforms", "success"),
                 ("First-party CONNECT / native Linux", "skipped"),
                 ("verify-platforms (ubuntu-22.04, true)", "success"),
+                ("verify-platforms (macos-15, false)", "success"),
                 ("verify-platforms (windows-latest, false)", "success"),
+                ("verify-scoped-network-native", "success"),
                 ("verify", "failure"),
                 ("verify-windows-native-mxc", "failure"),
             ))
@@ -838,7 +983,7 @@ gh() {
     def test_main_timeout_recovers_only_mxc_once(self):
         result, posts = self.recover()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
         jobs = self.jobs_data()
         # The authenticated attempt endpoint binds attempt 1 even when the
         # optional per-job run_attempt field is absent.
@@ -846,15 +991,28 @@ gh() {
             del job["run_attempt"]
         result, posts = self.recover(jobs=jobs)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
         jobs = self.jobs_data()
-        jobs["jobs"].append({
-            **jobs["jobs"][2], "name": "verify-platforms (macos-15, false)", "id": 107,
-        })
-        jobs["total_count"] += 1
+        jobs["jobs"] = [job for job in jobs["jobs"]
+                        if job["name"] != "verify-platforms (macos-15, false)"]
+        jobs["total_count"] = len(jobs["jobs"])
         result, posts = self.recover(jobs=jobs)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, [])
+
+    def test_wfp_recovery_accepts_expanded_registered_workflow_inventory(self):
+        jobs = self.jobs_data()
+        for index in range(9, 23):
+            jobs["jobs"].append({
+                "id": 200 + index, "name": f"newly-registered-check-{index}",
+                "conclusion": "success", "status": "completed",
+                "run_id": self.run_id, "run_attempt": 1,
+                "head_sha": self.head, "steps": [],
+            })
+        jobs["total_count"] = len(jobs["jobs"])
+        result, posts = self.recover(jobs=jobs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
 
     def test_wfp_recovery_rejects_untrusted_stale_or_other_attempts(self):
         for changes in (
@@ -935,24 +1093,44 @@ gh() {
     def test_post_failure_is_not_retried(self):
         result, posts = self.recover(POST_STATUS="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
 
-    def test_existing_unstarted_mac_recovery_is_unchanged(self):
+    def test_expanded_unstarted_mac_native_lane_recovers_only_when_isolated(self):
         jobs = self.jobs_data()
-        jobs["jobs"] = [job for job in jobs["jobs"] if job["name"] not in (
-            "First-party CONNECT / native Linux", "verify-windows-native-mxc",
-        )]
-        jobs["jobs"].append({
-            **jobs["jobs"][2], "name": "verify-platforms (macos-15, false)",
-            "id": 107, "conclusion": "cancelled", "steps": [],
-        })
+        jobs["jobs"][-1]["conclusion"] = "success"
+        mac = {
+            "id": 300, "name": "verify-platform-native (macos-15)",
+            "conclusion": "cancelled", "status": "completed", "runner_id": 0,
+            "run_id": self.run_id, "run_attempt": 1, "head_sha": self.head,
+            "steps": [],
+        }
+        jobs["jobs"].append(mac)
+        for index in range(21):
+            jobs["jobs"].append({
+                "id": 301 + index, "name": f"expanded-verify-job-{index}",
+                "conclusion": "success", "status": "completed",
+                "run_id": self.run_id, "run_attempt": 1,
+                "head_sha": self.head, "steps": [],
+            })
         jobs["total_count"] = len(jobs["jobs"])
         for event in ("push", "pull_request"):
             result, posts = self.recover(jobs=jobs, run=self.run_data(event=event))
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/107/rerun"])
-        jobs["jobs"][-1]["steps"] = [{"name": "Started"}]
-        result, posts = self.recover(jobs=jobs)
+            self.assertEqual(posts, [f"FAKE_POST repos/owner/product/actions/jobs/{mac['id']}/rerun"])
+        for mutation in (
+            {"steps": [{"name": "Started"}]}, {"runner_id": 42},
+            {"conclusion": "failure"},
+        ):
+            candidate = json.loads(json.dumps(jobs))
+            target = next(job for job in candidate["jobs"] if job["id"] == mac["id"])
+            target.update(mutation)
+            result, posts = self.recover(jobs=candidate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(posts, [])
+
+        unrelated_failure = json.loads(json.dumps(jobs))
+        unrelated_failure["jobs"][2]["conclusion"] = "failure"
+        result, posts = self.recover(jobs=unrelated_failure)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(posts, [])
 
