@@ -89,3 +89,55 @@ index bada846e..eea16fb9 100644
  impl Drop for Signals {
      fn drop(&mut self) {
          for (signal, previous) in self.previous.drain(..).rev() {
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs
+@@ -28,6 +28,8 @@
+ };
+ use windows_sys::core::BOOL;
+ 
++const VK_MENU: u16 = 0x12;
++
+ fn check(result: BOOL) -> io::Result<()> {
+     if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+ }
+@@ -179,8 +181,10 @@
+                 let key = unsafe { record.Event.KeyEvent };
+                 let unit = unsafe { key.uChar.UnicodeChar };
+                 // Translated sequences arrive as characters without a key code, NUL included; a zero character
+-                // with a key code is a key with no text, such as Shift alone.
+-                if key.bKeyDown == 0 || (unit == 0 && key.wVirtualKeyCode != 0) {
++                // with a key code is a key with no text, such as Shift alone. Windows commits Alt-code text on
++                // the Alt key-up record, so keep that one text-bearing release as a press for the shared parser.
++                let alt_code = key.bKeyDown == 0 && key.wVirtualKeyCode == VK_MENU && unit != 0;
++                if (key.bKeyDown == 0 && !alt_code) || (unit == 0 && key.wVirtualKeyCode != 0) {
+                     continue;
+                 }
+                 let repeat = usize::from(key.wRepeatCount.max(1)).min(room - units.len());
+@@ -531,4 +535,26 @@
+     }
+ 
+     #[test]
++    fn alt_code_release_delivers_committed_unicode_without_replaying_keyups() {
++        let _guard = DECODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        let records = [
++            key(true, 'ก' as u16, 0, 1),
++            key(false, 'ก' as u16, 0, 1),
++            key(false, '้' as u16, VK_MENU, 1),
++        ];
++        assert_eq!(decode(&records), "ก้".as_bytes());
++        assert_eq!(decode(&[key(false, 'a' as u16, 0x41, 1)]), b"");
++    }
++
++    #[test]
++    fn alt_code_release_pairs_supplementary_unicode() {
++        let _guard = DECODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        let units: Vec<u16> = "😀".encode_utf16().collect();
++        assert_eq!(
++            decode(&[key(false, units[0], VK_MENU, 1), key(false, units[1], VK_MENU, 1)]),
++            "😀".as_bytes()
++        );
++    }
++
++    #[test]
+     fn size_records_raise_resize_and_signals_drain_once() -> io::Result<()> {

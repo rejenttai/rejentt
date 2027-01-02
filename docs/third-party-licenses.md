@@ -19,8 +19,10 @@ Codex is a source reference for this migration. Rejentt builds, installs, and ru
 
 The root Cargo workspace builds the renderer-free CLI and App Server.
 The OpenTUI companion has its own manifest and lockfile under
-`examples/opentui-shell`. Its Windows build uses the vendored Crossterm
-keyboard decoder, not a second renderer. Each crate retains its own license.
+`examples/opentui-shell`. Windows production chat uses OpenTUI's local Win32
+console decoder. The credential-free preview retains the vendored Crossterm
+keyboard decoder; both use the same OpenTUI renderer. Each crate retains its
+own license.
 The companion uses local source-only OpenTUI 0.9.19 Rust bindings and a
 matching native archive built from the pinned upstream source with
 `-Dvideo=false`. The bundle build collects separate, target-specific native

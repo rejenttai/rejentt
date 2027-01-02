@@ -3,9 +3,14 @@
 These two local packages preserve the MIT Rust sources and both upstream
 `LICENSE` files from OpenTUI v0.9.19. The bundle builder compares the sources
 byte-for-byte with the SHA-256-verified upstream revision
-`56d37916b2f37f72271c2b557e18b9221ef5dabd`, except for three explicitly
+`56d37916b2f37f72271c2b557e18b9221ef5dabd`, except for four explicitly
 qualified Rejentt patches to `opentui/src/host.rs`, `opentui/src/term/mod.rs`,
-and `opentui/src/term/unix.rs`. The patch is recorded in
+`opentui/src/term/unix.rs`, and `opentui/src/term/windows.rs`. The Windows
+decoder preserves the committed Unicode character from an Alt-code key-up
+while continuing to ignore ordinary key-up text. The behavior follows the
+Windows record handling in the separately licensed Crossterm 0.29.0 source;
+no Crossterm runtime dependency is introduced into the native OpenTUI host.
+The OpenTUI patch is recorded in
 `vendor/patches/opentui-no-video-0.9.19-rejentt.patch`; qualification verifies
 both the upstream and patched file hashes and the patch hash. It installs
 shutdown signal handlers before terminal takeover, handles additional Unix
