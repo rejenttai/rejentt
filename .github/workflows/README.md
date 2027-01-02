@@ -1,6 +1,11 @@
 # CI verification strategy
 
-Status: local planner and gate tests pass; new revisions still require exact-head GitHub Actions evidence and independent review. The required check remains `verify` for a review-ready pull request.
+Status: the local planner and gate tests pass. The full automatic PR run for
+`1b296103` passed after targeted recovery of the unavailable macOS native lane,
+the failed Linux OpenTUI lane and the resulting `verify` aggregate. New
+revisions still need a matched cross-revision runner-minute measurement and
+independent exact-head review. The required check remains `verify` for a
+review-ready pull request.
 
 ## Architecture
 
@@ -108,15 +113,28 @@ verification.
 | `ci-completion-signal.yml::signal` | Operational completion reporting over exact registered check identities. |
 
 This checkpoint does not yet satisfy every acceptance item. MSRV has five
-independently evidenced suite lanes. Verify now separates model/Python,
-repository-integrity, TUI/release and native host suites from its core platform
-lane. The core lane still groups formatting, compilation, Clippy, general Rust
-tests, App Server tests and documentation examples; those compilation and test
-outputs are not yet published as integrity-bound artifacts for independent
-retry jobs. Exact-head hosted behavior across all automatic workflows, a
-matched wall-time and runner-minute comparison, and independent exact-head
-review remain unverified. The PR stays Draft until those applicable
-requirements are closed.
+independently evidenced suite lanes. Verify now separates formatting,
+all-target compilation and Clippy; general Rust tests and documentation
+examples; App Server tests/build/handshake; model/Python; repository integrity;
+TUI/release; and native host suites. The compile, general-test and App Server
+jobs depend on the platform compile job and restore the same OS/architecture
+Cargo target cache. Each unit has its own fingerprint and retry receipt. Verify
+does not yet publish those core build outputs as immutable artifacts with
+producer provenance; the installation build/test path does use a checksummed,
+provenance-bound artifact. TUI runtime and release/package checks still share
+per-platform jobs, so an independent no-video runtime retry repeats its lane's
+other selected work. Further decomposition and explicit build-artifact
+provenance remain acceptance work.
+
+Exact-head hosted behavior now covers all automatic workflows on
+`1b296103362f0c7198926c9b303a13b20f2f1b76`: Verify, MSRV, Coverage, CodeQL,
+Audit and Ubuntu installation passed. The manual OpenTUI qualification was
+correctly skipped. Verify's first attempt had one runner-admission cancellation
+and one Linux runtime failure; `gh run rerun --failed` ran those two lanes and
+the required aggregate only, and the second attempt passed. This proves
+targeted same-commit recovery for that run. A matched cross-revision
+runner-minute comparison and independent exact-head review remain unverified.
+The PR stays Draft until all applicable requirements are closed.
 
 Draft and ready PRs use the same exact change-impact plan and stable required
 check identities. MSRV, Coverage, CodeQL and installation run automatically
@@ -142,14 +160,18 @@ jobs (61.8% fewer job executions for that fixture). The planner
 test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. Verify-gate tests also reject missing, extra, failed or
-unexpectedly skipped registered job results. This is a controlled local
-planning measurement, not a hosted CI timing or a measured runner-minute
-reduction.
+unexpectedly skipped registered job results. For hosted context, the full
+automatic verification on `1b296103` consumed 197.07 runner-minutes across the
+first attempt and its targeted same-commit recovery. The six automatic
+workflows spanned 67 minutes 59 seconds from their shared start to the last
+successful Verify gate. These are the comparison baselines. A subsequent
+documentation-only PR revision will test cross-revision reuse; no reduction is
+claimed until that run finishes.
 
-Exact-head GitHub Actions behavior across all automatic jobs, cross-platform
-artifact reuse, runner-minute reduction and independent review remain pending.
 Draft runs execute automatic verification but do not grant release or manual
-native qualification authorization. These pending results are not claimed as
+native qualification authorization. Cross-revision evidence reuse, complete
+shared build-artifact provenance, measured runner-minute reduction and
+independent exact-head review remain pending. These results are not claimed as
 completed product CI qualification.
 
 ## Explicit Linux resource qualification
