@@ -154,7 +154,7 @@ workflow runs were Verify `53238483386`, MSRV `53238483409`, Coverage
 `53238483380`; OpenTUI no-video `53238483376` was correctly skipped. The
 comparison against the next docs-only PR revision is recorded in PR #1063.
 
-The exact-head local test results are 302 root tests passed and 46 script tests
+The exact-head local test results are 304 root tests passed and 46 script tests
 passed with 1 existing conditional skip. The hosted comparison above is the
 full-plan baseline, not a measured reduction. Cross-revision runner-minute
 reduction and independent exact-head review are still acceptance work.

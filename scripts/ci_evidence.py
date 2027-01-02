@@ -186,8 +186,8 @@ def verify_manifest(manifest: dict, *, expected_job: str, expected_workflow: str
     for key, value in output_artifacts.items():
         if (not isinstance(key, str) or not key or not isinstance(value, dict)
                 or type(value.get("artifact_id")) is not int or value["artifact_id"] < 1
-                or any(not isinstance(field, str) or field == "artifact_id"
-                       or not isinstance(item, (str, int))
+                or any(not isinstance(field, str)
+                       or (field != "artifact_id" and type(item) not in (str, int))
                        for field, item in value.items())):
             return False, "evidence output artifact identities are malformed"
     if not isinstance(manifest.get("source_sha"), str) or not re.fullmatch(
@@ -286,10 +286,10 @@ def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
     maximum_age = timedelta(hours=max_age_hours) if max_age_hours else timedelta(days=30)
     candidates = []
     artifacts = api.artifacts()
-    artifacts_by_name = {
-        artifact.get("name"): artifact for artifact in artifacts
-        if isinstance(artifact, dict) and isinstance(artifact.get("name"), str)
-    }
+    artifacts_by_name: dict[str, list[dict]] = {}
+    for candidate in artifacts:
+        if isinstance(candidate, dict) and isinstance(candidate.get("name"), str):
+            artifacts_by_name.setdefault(candidate["name"], []).append(candidate)
     for artifact in artifacts:
         name = artifact.get("name")
         prefix = artifact_name("attempt", workflow, job, input_fingerprint, matrix, 1).rsplit("-", 1)[0]
@@ -312,11 +312,12 @@ def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
 
     for created, artifact, attempt, run_id in sorted(candidates, reverse=True, key=lambda row: row[0]):
         success_name = artifact_name("success", workflow, job, input_fingerprint, matrix, attempt)
-        success_artifact = artifacts_by_name.get(success_name)
-        if (not isinstance(success_artifact, dict) or success_artifact.get("expired") is not False
-                or not isinstance(success_artifact.get("workflow_run"), dict)
-                or success_artifact["workflow_run"].get("id") != run_id
-                or success_artifact.get("id") is None):
+        success_artifact = next((candidate for candidate in artifacts_by_name.get(success_name, [])
+                                 if candidate.get("expired") is False
+                                 and isinstance(candidate.get("workflow_run"), dict)
+                                 and candidate["workflow_run"].get("id") == run_id
+                                 and type(candidate.get("id")) is int), None)
+        if success_artifact is None:
             return None
         try:
             run = api.get(f"actions/runs/{run_id}/attempts/{attempt}")

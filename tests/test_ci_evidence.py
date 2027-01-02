@@ -96,6 +96,42 @@ class EvidenceArtifactTests(unittest.TestCase):
         self.assertEqual(result["success_artifact_id"], 801)
         self.assertEqual(len(api.requests), 2)
 
+    def test_duplicate_artifact_names_are_matched_to_their_source_run(self):
+        older = self.artifacts()
+        newer_run_id = self.run_id + 1
+        newer = []
+        for artifact in older:
+            newer.append({
+                **artifact,
+                "id": artifact["id"] + 100,
+                "created_at": "2027-01-01T23:00:00+00:00",
+                "workflow_run": {
+                    "id": newer_run_id,
+                    "repository_id": 7,
+                    "head_repository_id": 7,
+                },
+            })
+        # GitHub returns the more recent artifacts first. The same receipt names
+        # can exist in several runs because names bind inputs, not run IDs.
+        api = self.Api(
+            [*newer, *older],
+            self.run_record(head_sha="c" * 40),
+            [{"name": self.check_name, "status": "completed", "conclusion": "success"}],
+        )
+        result = EVIDENCE.lookup_evidence(
+            api,
+            repository_id=7,
+            workflow=self.workflow,
+            job=self.job,
+            check_name=self.check_name,
+            input_fingerprint=self.fingerprint,
+            matrix=self.matrix,
+            event="pull_request",
+            now=self.now,
+        )
+        self.assertEqual(result["run_id"], newer_run_id)
+        self.assertEqual(result["success_artifact_id"], 901)
+
     def test_failed_or_wrong_job_run_never_reuses_artifact(self):
         for run, jobs in [
             (self.run_record(conclusion="failure"), [{
@@ -260,6 +296,55 @@ class EvidenceArtifactTests(unittest.TestCase):
             repository_id=7,
         )
         self.assertFalse(verified)
+
+    def test_build_evidence_accepts_well_formed_output_artifact_identity(self):
+        facts = {
+            "runner": "ubuntu-24.04",
+            "toolchain": "rust-stable",
+            "matrix": {},
+            "runner_os": "Linux",
+            "runner_arch": "X64",
+            "image_os": "ubuntu24",
+            "image_version": "20270101.1",
+            "github_actions": "true",
+            "runner_environment": "github-hosted",
+            "rustc": "rustc 1.94.1",
+        }
+        outputs = {
+            "install-candidate": {
+                "artifact_id": 44,
+                "archive_sha": "a" * 64,
+                "source_sha": "b" * 40,
+                "environment_sha": "c" * 64,
+            },
+        }
+        manifest = EVIDENCE.evidence_manifest(
+            kind="success", job=self.job, workflow=self.workflow,
+            check_name=self.check_name, input_fingerprint=self.fingerprint,
+            facts=facts, run_id=self.run_id, run_attempt=self.attempt,
+            source_sha="b" * 40, tested_sha="d" * 40,
+            event="pull_request", repository_id=7,
+            output_artifacts=outputs,
+        )
+        verified, reason = EVIDENCE.verify_manifest(
+            manifest, expected_job=self.job, expected_workflow=self.workflow,
+            expected_check_name=self.check_name, input_fingerprint=self.fingerprint,
+            facts=facts, run_id=self.run_id, run_attempt=self.attempt,
+            repository_id=7,
+        )
+        self.assertTrue(verified, reason)
+
+        malformed = dict(manifest, output_artifacts={
+            "install-candidate": {"artifact_id": "44", "archive_sha": "a" * 64},
+        })
+        verified, reason = EVIDENCE.verify_manifest(
+            malformed, expected_job=self.job, expected_workflow=self.workflow,
+            expected_check_name=self.check_name, input_fingerprint=self.fingerprint,
+            facts=facts, run_id=self.run_id, run_attempt=self.attempt,
+            repository_id=7,
+        )
+        self.assertFalse(verified)
+        self.assertEqual(reason, "evidence output artifact identities are malformed")
 
     def test_reused_build_output_requires_live_same_run_trusted_artifact(self):
         outputs = {"install-candidate": {"artifact_id": 44, "archive_sha": "a" * 64}}
