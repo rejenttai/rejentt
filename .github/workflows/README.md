@@ -1,9 +1,8 @@
 # CI verification strategy
 
-Status: the full automatic PR run for `cdf88394` passed across Linux, macOS
-and Windows. The required check remains `verify` for a review-ready pull
-request. Run-specific incremental measurements and independent review are
-tracked on [Draft PR #1063](https://github.com/rejenttai/rejentt/pull/1063).
+Status: Draft PR #1063 remains open while the final exact-head run, artifact
+provenance work and independent review remain pending. The required check
+remains `verify` for a review-ready pull request.
 
 ## Architecture
 
@@ -13,6 +12,10 @@ runner, toolchain, input, dependency and stable check identity. Both the
 existing `plan-draft-ci.py` planner and the evidence adapter validate this
 inventory. An unregistered workflow/job, missing input declaration, unresolved
 matrix check name, invalid dependency or cycle fails the planner contract.
+For every automatic impact job, the registry check identity must match the
+workflow's actual explicit or default GitHub display name, including every
+matrix dimension. A name drift fails contract validation before evidence can
+be reused.
 The contract also reads the Verify aggregate's explicit `needs` list and
 requires every registered Verify job to be represented there. Every multi-job
 workflow declares one aggregate gate that preserves the workflow's trigger and
@@ -151,22 +154,29 @@ automatic full-plan run on `668e968fef95f6b4ab63ff4ca6b24b40b2cd07ab`
 completed 37 runner jobs and consumed 193.75 runner-minutes. Its automatic
 workflow runs were Verify `53248326666`, MSRV `53248326662`, Coverage
 `53248326762`, CodeQL `53248326669`, Audit `53248326664`, and Ubuntu install
-`53248326715`; OpenTUI no-video `53248326663` was correctly skipped. A
-docs-only cross-revision run is the next hosted measurement; runner-minute
-reduction has not yet been measured.
+`53248326715`; OpenTUI no-video `53248326663` was correctly skipped. The
+cross-revision run for head `2d713182f1f99afe6b6d774f75be8d3dc03be095`
+completed successfully with 37 runner jobs and 146.95 runner-minutes, a 24.2%
+reduction in summed runner duration against that baseline. Seventeen exact
+receipts were reused across Verify, MSRV, Coverage, CodeQL, Audit and
+installation. The run also exposed TUI/release matrix check-name drift; this
+revision fixes that mapping and makes the registry reject future drift. The
+24.2% result records behavior before that fix and is not the final measurement.
 
 At this revision, `python3 -B tests/test_ci_evidence.py` passed 10 tests,
-`python3 -B -m unittest discover -s tests -p 'test_*.py'` passed 305 root
+`python3 -B -m unittest discover -s tests -p 'test_*.py'` passed 306 root
 workflow tests, and `python3 -B -m unittest discover -s scripts/tests` passed
 46 tests with 1 existing conditional skip. The Rust workspace passed
 `cargo +1.94.1 test --all-targets --locked --offline`. The hosted total above
 is a full-plan baseline, not a measured reduction.
 
 Draft runs execute automatic verification but do not grant release or manual
-native qualification authorization. Cross-revision evidence reuse, complete
-shared build-artifact provenance, measured runner-minute reduction and
-independent exact-head review remain pending. These results are not claimed as
-completed product CI qualification.
+native qualification authorization. The measured cross-revision run confirms
+reuse and a runner-minute reduction, while the corrected check-name mapping
+still needs exact-head hosted verification. Complete shared build-artifact
+provenance, the post-fix runner-minute measurement and independent exact-head
+review remain pending. These results are not claimed as completed product CI
+qualification.
 
 ## Explicit Linux resource qualification
 

@@ -121,6 +121,51 @@ def _workflow_job_runner(path: Path, job_id: str) -> str:
     return found
 
 
+def _workflow_job_name(path: Path, job_id: str) -> str | None:
+    """Read an explicit job display name, rejecting duplicate declarations."""
+    in_job = False
+    found = None
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line == f"  {job_id}:":
+            in_job = True
+            continue
+        if in_job and line.startswith("  ") and not line.startswith("    "):
+            break
+        if not in_job:
+            continue
+        match = re.fullmatch(r"    name:\s*(.*?)\s*", line)
+        if match:
+            value = match.group(1)
+            if found is not None or not value:
+                raise ValueError(f"duplicate or empty job name in {Path(path).name}::{job_id}")
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            found = value
+    if not in_job:
+        raise ValueError(f"job name block is unreadable: {Path(path).name}::{job_id}")
+    return found
+
+
+def _expected_check_name_template(path: Path, job_id: str, spec: dict) -> str:
+    """Derive GitHub's check name from an explicit or default matrix job name."""
+    explicit = _workflow_job_name(path, job_id)
+    if explicit is not None:
+        template = re.sub(
+            r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}",
+            r"{matrix.\1}",
+            explicit,
+        )
+        if "${{" in template:
+            raise ValueError(f"unsupported dynamic check identity in {Path(path).name}::{job_id}")
+        return template
+    lanes = spec.get("matrix_lanes")
+    if not lanes:
+        return job_id
+    fields = list(lanes[0])
+    suffix = ", ".join("{matrix." + field + "}" for field in fields)
+    return f"{job_id} ({suffix})"
+
+
 def _workflow_job_matrix(path: Path, job_id: str):
     """Read a supported static matrix or one dynamic matrix expression."""
     lines = Path(path).read_text(encoding="utf-8").splitlines()
@@ -447,6 +492,18 @@ def load_registry(repo_root: Path) -> dict:
             if "matrix_output" in spec and not isinstance(spec["matrix_output"], str):
                 raise ValueError(f"invalid dynamic matrix output for {full_id}")
             _validate_matrix_contract(workflow_directory / workflow_name, workflow_name, job_id, spec)
+            if spec["selection"] == "impact":
+                try:
+                    expected_check_name = _expected_check_name_template(
+                        workflow_directory / workflow_name, job_id, spec,
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"invalid reusable check identity for {full_id}") from exc
+                if spec["check_name"] != expected_check_name:
+                    raise ValueError(
+                        f"registered check identity disagrees with workflow job name for {full_id}: "
+                        f"expected {expected_check_name!r}"
+                    )
             actual_runner = _workflow_job_runner(workflow_directory / workflow_name, job_id)
             registered_runner = spec["runner"]
             if registered_runner.startswith("matrix:"):

@@ -595,7 +595,7 @@
           "inputs_from": [],
           "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
           "toolchain": "rust-stable+python3.12",
-          "check_name": "verify-tui-runtime ({matrix.os})",
+          "check_name": "verify-tui-runtime ({matrix.os}, {matrix.run_catalog})",
           "matrix_output": "matrix",
           "matrix_lanes": [
             {
@@ -688,7 +688,7 @@
           "inputs_from": [],
           "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
           "toolchain": "rust-stable+python3.12",
-          "check_name": "verify-release-package ({matrix.os})",
+          "check_name": "verify-release-package ({matrix.os}, {matrix.run_catalog})",
           "matrix_output": "matrix",
           "matrix_lanes": [
             {

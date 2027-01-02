@@ -116,6 +116,29 @@ class WorkflowRegistryTests(unittest.TestCase):
         self.assertIn("windows_release_bundle_build", release)
         self.assertNotIn("windows_tui_preview", release)
 
+    def test_registered_reusable_check_names_match_actual_matrix_job_names(self):
+        registry = PLAN.load_registry(ROOT)
+        jobs = registry["workflows"]["verify.yml"]["jobs"]
+        for job in ("verify-tui-runtime", "verify-release-package"):
+            self.assertEqual(
+                jobs[job]["check_name"],
+                f"{job} ({{matrix.os}}, {{matrix.run_catalog}})",
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            registry_path = root / ".github/ci-workflows.json"
+            source = registry_path.read_text(encoding="utf-8")
+            source = source.replace(
+                '"check_name": "verify-tui-runtime ({matrix.os}, {matrix.run_catalog})"',
+                '"check_name": "verify-tui-runtime ({matrix.os})"',
+                1,
+            )
+            registry_path.write_text(source, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "registered check identity disagrees"):
+                PLAN.load_registry(root)
+
     def test_strategy_readme_is_explicitly_non_verification_input(self):
         registry = PLAN.load_registry(ROOT)
         evidence = {}
