@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 
 from ci_evidence import (
     GitHubActionsApi, _check_name, _matrix_suffix, environment_fingerprint,
-    runner_facts,
+    runner_facts, latest_job_execution,
 )
 from ci_job_plan import fingerprint_jobs, load_registry
 
@@ -87,31 +87,23 @@ def locate_envelope(api, *, run_id: int, attempt: int, repository_id: int,
                     head_repository_id: int, matrix: dict, check_name: str,
                     producer: str = PRODUCER) -> tuple[int, int]:
     """Find the latest producer attempt; a failed later attempt forbids older reuse."""
-    for candidate in range(attempt, 0, -1):
-        response = api.get(f"actions/runs/{run_id}/attempts/{candidate}/jobs?per_page=100")
-        jobs = response.get("jobs")
-        if (not isinstance(jobs, list) or type(response.get("total_count")) is not int
-                or len(jobs) != response["total_count"]):
-            raise ValueError("current-run job inventory is incomplete")
-        matches = [job for job in jobs if job.get("name") == check_name]
-        if not matches:
-            continue
-        if (len(matches) != 1 or matches[0].get("conclusion") != "success"
-                or matches[0].get("status") != "completed"):
-            raise ValueError("latest release build lane was not successful")
-        producer_attempt = matches[0].get("run_attempt", candidate)
-        if type(producer_attempt) is not int or not 1 <= producer_attempt <= candidate:
-            raise ValueError("producer job attempt is invalid")
-        name = envelope_name(run_id, producer_attempt, matrix, producer)
-        data = api.get(f"actions/runs/{run_id}/artifacts?" + urlencode({"name": name}))
-        artifacts = data.get("artifacts")
-        if not isinstance(artifacts, list) or len(artifacts) != 1 or data.get("total_count") != 1:
-            raise ValueError("exact successful producer envelope is missing or ambiguous")
-        return exact_artifact(
-            artifacts[0], run_id=run_id, repository_id=repository_id,
-            head_repository_id=head_repository_id, name=name,
-        ), producer_attempt
-    raise ValueError("no successful producer lane in this workflow run")
+    try:
+        producer_attempt, job = latest_job_execution(
+            api, run_id=run_id, attempt=attempt, check_name=check_name,
+        )
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
+    if job.get("status") != "completed" or job.get("conclusion") != "success":
+        raise ValueError("latest release build lane was not successful")
+    name = envelope_name(run_id, producer_attempt, matrix, producer)
+    data = api.get(f"actions/runs/{run_id}/artifacts?" + urlencode({"name": name}))
+    artifacts = data.get("artifacts")
+    if not isinstance(artifacts, list) or len(artifacts) != 1 or data.get("total_count") != 1:
+        raise ValueError("exact successful producer envelope is missing or ambiguous")
+    return exact_artifact(
+        artifacts[0], run_id=run_id, repository_id=repository_id,
+        head_repository_id=head_repository_id, name=name,
+    ), producer_attempt
 
 
 def pack(stage: Path, archive: Path) -> str:

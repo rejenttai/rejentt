@@ -370,6 +370,77 @@ def _parse_utc(value: object) -> datetime | None:
         return None
 
 
+
+def latest_job_execution(api, *, run_id: int, attempt: int, check_name: str) -> tuple[int, dict]:
+    """Resolve actual execution, not GitHub's copied job ID or rerun attempt label."""
+    if type(attempt) is not int or not 1 <= attempt <= MAX_RUN_ATTEMPT:
+        raise RuntimeError("GitHub indexed job attempt is invalid")
+
+    def lane(candidate):
+        inventory = api.get(f"actions/runs/{run_id}/attempts/{candidate}/jobs?per_page=100")
+        jobs = inventory.get("jobs")
+        if (not isinstance(jobs, list) or type(inventory.get("total_count")) is not int
+                or len(jobs) != inventory["total_count"]
+                or not all(isinstance(item, dict) for item in jobs)):
+            raise RuntimeError("GitHub indexed job inventory is incomplete")
+        matches = [item for item in jobs if item.get("name") == check_name]
+        if len(matches) > 1:
+            raise RuntimeError("GitHub indexed job identity is ambiguous")
+        if not matches:
+            return None
+        item = matches[0]
+        reported = item.get("run_attempt", candidate)
+        if type(reported) is not int or not 1 <= reported <= candidate:
+            raise RuntimeError("GitHub indexed job attempt is invalid")
+        return item
+
+    def execution(item):
+        started = _parse_utc(item.get("started_at"))
+        completed = _parse_utc(item.get("completed_at"))
+        steps = item.get("steps")
+        if (item.get("run_id") != run_id or not isinstance(item.get("head_sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", item["head_sha"])
+                or type(item.get("runner_id")) is not int or item["runner_id"] < 1
+                or started is None or completed is None or completed < started
+                or not isinstance(steps, list) or not steps):
+            raise RuntimeError("GitHub copied job execution identity is incomplete")
+        if not all(isinstance(step, dict) and type(step.get("number")) is int
+                   and isinstance(step.get("name"), str) for step in steps):
+            raise RuntimeError("GitHub copied job step identity is invalid")
+        return (item["head_sha"], item["runner_id"], started, completed,
+                item.get("status"), item.get("conclusion"), steps)
+
+    latest = None
+    resolved = attempt
+    for candidate in range(attempt, 0, -1):
+        item = lane(candidate)
+        if item is None:
+            continue
+        if latest is None:
+            latest, resolved = item, candidate
+            if item.get("status") != "completed" or item.get("conclusion") != "success":
+                return resolved, latest
+            execution(latest)
+            continue
+        current = execution(latest)
+        prior_end = _parse_utc(item.get("completed_at"))
+        if (item.get("run_id") == run_id and item.get("head_sha") == current[0]
+                and prior_end is not None and current[2] > prior_end):
+            break  # A later real execution supersedes even a never-started earlier job.
+        prior = execution(item)
+        if current == prior:
+            latest, resolved = item, candidate
+        elif current[0] != prior[0] or current[2] <= prior[3]:
+            raise RuntimeError("GitHub copied job execution history is ambiguous")
+        else:
+            break  # A genuine new execution supersedes the older one.
+    if latest is None:
+        raise RuntimeError("GitHub discovery index has no authenticated registered job")
+    if latest.get("run_attempt", resolved) != resolved:
+        raise RuntimeError("GitHub copied job execution origin is ambiguous")
+    return resolved, latest
+
+
 def validate_discovery_index(artifact: dict, *, name: str, run_id: int,
                              repository_id: int, head_repository_id: int,
                              expected_id: int | None = None,
@@ -552,33 +623,15 @@ class GitHubActionsApi:
             # A later rerun may have touched unrelated jobs. Find the actual
             # latest execution of this registered lane and reject a newer
             # missing attempt receipt, even when a prior success exists.
-            found = False
-            while candidate >= 1:
-                inventory = self.get(f"actions/runs/{run_id}/attempts/{candidate}/jobs?per_page=100")
-                jobs = inventory.get("jobs")
-                if (not isinstance(jobs, list) or type(inventory.get("total_count")) is not int
-                        or len(jobs) != inventory["total_count"]):
-                    raise RuntimeError("GitHub indexed job inventory is incomplete")
-                matches = [item for item in jobs if item.get("name") == check_name]
-                if not matches:
-                    candidate -= 1
-                    continue
-                if len(matches) != 1:
-                    raise RuntimeError("GitHub indexed job identity is ambiguous")
-                latest = matches[0]
-                resolved = latest.get("run_attempt", candidate)
-                if type(resolved) is not int or not 1 <= resolved <= candidate:
-                    raise RuntimeError("GitHub indexed job attempt is invalid")
-                if (run_id, resolved) not in admitted_attempts:
-                    actual = (_parse_utc(latest.get("completed_at"))
-                              or _parse_utc(latest.get("started_at"))
-                              or _parse_utc(run.get("updated_at")))
-                    if actual is None or actual >= newest_attempt:
-                        raise RuntimeError("newest indexed job lacks an immutable attempt receipt")
-                found = True
-                break
-            if not found:
-                raise RuntimeError("GitHub discovery index has no authenticated registered job")
+            resolved, latest = latest_job_execution(
+                self, run_id=run_id, attempt=candidate, check_name=check_name,
+            )
+            if (run_id, resolved) not in admitted_attempts:
+                actual = (_parse_utc(latest.get("completed_at"))
+                          or _parse_utc(latest.get("started_at"))
+                          or _parse_utc(run.get("updated_at")))
+                if actual is None or actual >= newest_attempt:
+                    raise RuntimeError("newest indexed job lacks an immutable attempt receipt")
         return receipts
 
     def output_artifacts(self, outputs: dict) -> list[dict]:

@@ -33,6 +33,10 @@ class ReleaseArtifactTests(unittest.TestCase):
                 if "/attempts/1/" in resource:
                     return {"total_count": 1, "jobs": [{
                         "name": outer.check_name, "conclusion": "success", "status": "completed",
+                        "run_id": 123, "run_attempt": 1, "head_sha": "a" * 40, "runner_id": 77,
+                        "started_at": "2027-01-02T12:12:30Z",
+                        "completed_at": "2027-01-02T12:33:02Z",
+                        "steps": [{"name": "Set up job", "number": 1}],
                     }]}
                 if "/artifacts?" in resource:
                     return {"total_count": 1, "artifacts": [outer.artifact(
@@ -44,24 +48,83 @@ class ReleaseArtifactTests(unittest.TestCase):
             head_repository_id=7, matrix=self.matrix, check_name=self.check_name,
         ), (55, 1))
 
-    def test_retry_inventory_may_include_earlier_successful_producer(self):
+    def test_retry_inventory_copies_job_with_new_id_and_attempt(self):
         outer = self
         class Api:
             def get(self, resource):
-                if "/attempts/2/" in resource:
+                if "/attempts/" in resource:
+                    attempt = int(resource.split("/attempts/")[1].split("/")[0])
                     return {"total_count": 1, "jobs": [{
-                        "name": outer.check_name, "conclusion": "success",
-                        "status": "completed", "run_attempt": 1,
+                        "name": outer.check_name, "conclusion": "success", "status": "completed",
+                        "id": 1000 + attempt, "run_id": 123, "run_attempt": attempt,
+                        "head_sha": "a" * 40, "runner_id": 77,
+                        "started_at": "2027-01-02T12:12:30Z",
+                        "completed_at": "2027-01-02T12:33:02Z",
+                        "steps": [{"name": "Set up job", "number": 1,
+                                   "started_at": "2027-01-02T12:12:31Z",
+                                   "completed_at": "2027-01-02T12:12:33Z"}],
                     }]}
                 if "/artifacts?" in resource:
-                    return {"total_count": 1, "artifacts": [outer.artifact(
-                        TRANSFER.envelope_name(outer.run_id, 1, outer.matrix)
-                    )]}
+                    self_expected = TRANSFER.envelope_name(outer.run_id, 1, outer.matrix)
+                    from urllib.parse import parse_qs, urlsplit
+                    outer.assertEqual(parse_qs(urlsplit(resource).query)["name"], [self_expected])
+                    return {"total_count": 1, "artifacts": [outer.artifact(self_expected)]}
                 raise AssertionError(resource)
         self.assertEqual(TRANSFER.locate_envelope(
             Api(), run_id=self.run_id, attempt=2, repository_id=7,
             head_repository_id=7, matrix=self.matrix, check_name=self.check_name,
         ), (55, 1))
+
+    def test_copied_execution_history_cannot_hide_mismatched_or_ambiguous_origin(self):
+        outer = self
+        class Api:
+            def __init__(self, mode):
+                self.mode = mode
+            def get(self, resource):
+                if "/attempts/" in resource:
+                    attempt = int(resource.split("/attempts/")[1].split("/")[0])
+                    item = {"name": outer.check_name, "status": "completed", "conclusion": "success",
+                            "run_id": 123, "run_attempt": attempt, "head_sha": "a" * 40,
+                            "runner_id": 77, "started_at": "2027-01-02T12:12:30Z",
+                            "completed_at": "2027-01-02T12:33:02Z",
+                            "steps": [{"name": "Setup", "number": 1}]}
+                    if attempt == 1 and self.mode == "ambiguous":
+                        return {"total_count": 2, "jobs": [item, item]}
+                    if attempt == 1 and self.mode == "mismatched":
+                        item["runner_id"] = 88
+                    if attempt == 1 and self.mode == "wrong-run":
+                        item["run_id"] = 999
+                    if attempt == 1 and self.mode == "new-execution":
+                        item.update(started_at="2027-01-02T11:00:00Z",
+                                    completed_at="2027-01-02T11:30:00Z",
+                                    conclusion="cancelled", steps=[])
+                    return {"total_count": 1, "jobs": [item]}
+                if "/artifacts?" in resource and self.mode == "new-execution":
+                    return {"total_count": 1, "artifacts": [outer.artifact(
+                        TRANSFER.envelope_name(outer.run_id, 2, outer.matrix))]}
+                raise AssertionError("untrusted history reached artifact discovery")
+        kwargs = dict(run_id=self.run_id, attempt=2, repository_id=7,
+                      head_repository_id=7, matrix=self.matrix, check_name=self.check_name)
+        for mode in ("ambiguous", "mismatched", "wrong-run"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                TRANSFER.locate_envelope(Api(mode), **kwargs)
+        self.assertEqual(TRANSFER.locate_envelope(Api("new-execution"), **kwargs), (55, 2))
+
+    def test_malformed_inventory_or_isolated_success_cannot_select_envelope(self):
+        outer = self
+        class Api:
+            def __init__(self, item):
+                self.item = item
+            def get(self, resource):
+                if "/attempts/1/" in resource:
+                    return {"total_count": 1, "jobs": [self.item]}
+                raise AssertionError("malformed origin reached artifact discovery")
+        for item in (None, "invalid", {"name": outer.check_name,
+                                        "status": "completed", "conclusion": "success"}):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                TRANSFER.locate_envelope(Api(item), run_id=self.run_id, attempt=1,
+                                         repository_id=7, head_repository_id=7,
+                                         matrix=self.matrix, check_name=self.check_name)
 
     def test_failed_later_producer_never_reuses_older_envelope(self):
         outer = self

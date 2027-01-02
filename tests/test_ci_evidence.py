@@ -260,7 +260,7 @@ class EvidenceArtifactTests(unittest.TestCase):
         }
 
     def production_receipts(self, *, indexes=None, run_attempt=2, receipt_attempt=2,
-                            missing_job=False, lookup=False):
+                            missing_job=False, lookup=False, copied=False):
         """Model exact artifact names; unrelated history is deliberately huge."""
         from urllib.parse import parse_qs, urlsplit
         api = EVIDENCE.GitHubActionsApi("example/product", "read-only-token")
@@ -290,17 +290,26 @@ class EvidenceArtifactTests(unittest.TestCase):
                                        updated_at="2027-01-01T23:30:00Z")
             if resource == f"actions/runs/{self.run_id}/attempts/{receipt_attempt}":
                 return self.run_record(id=self.run_id, run_attempt=receipt_attempt)
+            def success_job(attempt):
+                return {"name": self.check_name, "status": "completed",
+                        "conclusion": "success", "run_attempt": attempt,
+                        "run_id": self.run_id, "id": 1000 + attempt,
+                        "head_sha": "b" * 40, "runner_id": 77,
+                        "started_at": self.created, "completed_at": "2027-01-01T22:10:00Z",
+                        "steps": [{"name": "Set up job", "number": 1,
+                                   "started_at": self.created,
+                                   "completed_at": "2027-01-01T22:10:00Z"}]}
             if (run_attempt != receipt_attempt
                     and resource == f"actions/runs/{self.run_id}/attempts/{run_attempt}/jobs?per_page=100"):
                 jobs = [{"name": self.check_name, "status": "completed",
                          "conclusion": "failure", "run_attempt": run_attempt,
-                         "started_at": "2027-01-01T23:00:00Z"}] if missing_job else []
+                         "started_at": "2027-01-01T23:00:00Z"}] if missing_job else (
+                         [success_job(run_attempt)] if copied else [])
                 return {"total_count": len(jobs), "jobs": jobs}
             if resource == f"actions/runs/{self.run_id}/attempts/{receipt_attempt}/jobs?per_page=100":
-                jobs = [{"name": self.check_name, "status": "completed",
-                         "conclusion": "success", "run_attempt": receipt_attempt,
-                         "started_at": self.created}]
-                return {"total_count": len(jobs), "jobs": jobs}
+                return {"total_count": 1, "jobs": [success_job(receipt_attempt)]}
+            if resource.startswith(f"actions/runs/{self.run_id}/attempts/") and "/jobs?" in resource:
+                return {"total_count": 0, "jobs": []}
             raise AssertionError(resource)
 
         args = dict(workflow=self.workflow, job=self.job, fingerprint=self.fingerprint,
@@ -351,6 +360,9 @@ class EvidenceArtifactTests(unittest.TestCase):
         # still the latest actual execution, so its receipt remains visible.
         receipts, _ = self.production_receipts(run_attempt=3, receipt_attempt=2)
         self.assertEqual(len(receipts), 2)
+        copied_receipts, _ = self.production_receipts(
+            run_attempt=3, receipt_attempt=2, copied=True)
+        self.assertEqual(len(copied_receipts), 2)
 
     def test_index_requires_actual_identity_uniqueness_and_retention(self):
         index = self.discovery_index()
