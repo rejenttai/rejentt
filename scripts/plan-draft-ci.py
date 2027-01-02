@@ -576,6 +576,14 @@ def build_plan(
     plan["native_platform_matrix"] = plan["native_platforms"] or [
         {"os": "ubuntu-22.04"}
     ]
+    if registry is not None:
+        debug_lanes = registry["workflows"]["verify.yml"]["jobs"]["build-tui-debug"]["matrix_lanes"]
+    else:
+        debug_lanes = [
+            {"os": "ubuntu-22.04", "run_catalog": True},
+            {"os": "windows-latest", "run_catalog": False},
+        ]
+    plan["tui_debug_matrix"] = [lane for lane in debug_lanes if lane in plan["matrix"]]
     plan["native_platforms_required"] = bool(plan["native_platforms"])
     if registry is None:
         try:

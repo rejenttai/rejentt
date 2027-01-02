@@ -44,7 +44,7 @@ class WorkflowRegistryTests(unittest.TestCase):
         )
         self.assertEqual(set(verify_jobs), {
             "plan-platforms", "qualify-managed-connect", "verify-platforms",
-            "verify-tui-runtime", "build-release-package", "verify-release-package",
+            "build-tui-debug", "verify-tui-runtime", "build-release-package", "verify-release-package",
             "verify-platform-tests", "verify-app-server",
             "verify-platform-native", "verify-native-adapters", "verify-tui-contract", "verify-model-catalog", "verify-integrity",
             "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
@@ -207,8 +207,7 @@ class WorkflowRegistryTests(unittest.TestCase):
             ("verify-release-package", "run_release"),
         ):
             expected = ["plan-platforms", "verify-platforms"]
-            if job == "verify-release-package":
-                expected.append("build-release-package")
+            expected.append("build-release-package" if job == "verify-release-package" else "build-tui-debug")
             self.assertEqual(jobs[job]["depends_on"], expected)
             self.assertEqual(jobs[job]["matrix_lanes"], jobs["verify-platforms"]["matrix_lanes"])
             self.assertEqual(jobs[job]["planner_output"], planner_output)
@@ -224,7 +223,16 @@ class WorkflowRegistryTests(unittest.TestCase):
         release = workflow.split("  verify-release-package:\n", 1)[1].split(
             "  verify-scoped-network-native:\n", 1
         )[0]
-        self.assertIn("windows_debug_bundle_build", runtime)
+        debug_producer = workflow.split("  build-tui-debug:\n", 1)[1].split("  verify-tui-runtime:\n", 1)[0]
+        self.assertIn("windows_debug_bundle_build", debug_producer)
+        self.assertNotIn("windows_debug_bundle_build", runtime)
+        self.assertIn("restore_tui_debug_build", runtime)
+        self.assertEqual({lane["os"] for lane in jobs["build-tui-debug"]["matrix_lanes"]},
+                         {"ubuntu-22.04", "windows-latest"})
+        instances = PLAN._job_instances(registry)
+        self.assertEqual(instances["verify.yml::verify-tui-runtime[os=macos-15,run_catalog=false]"]["input_dependencies"], set())
+        self.assertEqual(instances["verify.yml::verify-tui-runtime[os=windows-latest,run_catalog=false]"]["input_dependencies"],
+                         {"verify.yml::build-tui-debug[os=windows-latest,run_catalog=false]"})
         self.assertNotIn("windows_release_bundle_build", runtime)
         self.assertIn("windows_release_bundle_build", producer)
         self.assertNotIn("windows_release_bundle_build", release)
@@ -645,6 +653,12 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertEqual(result["jobs"][build]["state"], "reused")
         self.assertEqual(result["jobs"][install]["state"], "execute")
 
+    def test_debug_consumer_only_change_retains_compatible_bundle_producer(self):
+        planned = self.plan_after_changed_inputs(["scripts/qualify-realtime-workstream.py"])
+        for lane in ("ubuntu-22.04,run_catalog=true", "windows-latest,run_catalog=false"):
+            self.assertEqual(planned["jobs"][f"verify.yml::build-tui-debug[os={lane}]"]["state"], "reused")
+            self.assertEqual(planned["jobs"][f"verify.yml::verify-tui-runtime[os={lane}]"]["state"], "execute")
+
     def test_matrix_lanes_have_independent_states_and_stable_check_names(self):
         result = self.plan_after_changed_inputs(["src/tools/process/host/windows.rs"])
         windows = "verify.yml::verify-platforms[os=windows-latest,run_catalog=false]"
@@ -845,8 +859,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (46, 19, 22, 5))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 58.7, places=1)
+                         (48, 21, 22, 5))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 56.25, places=2)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 

@@ -86,7 +86,7 @@ class ReleaseArtifactTests(unittest.TestCase):
                 return outer.artifact(TRANSFER.archive_name(123, 1, outer.matrix))
         source, fingerprint, environment = "a" * 40, "b" * 64, "c" * 64
         envelope = {
-            "run_id": 123, "run_attempt": 1, "matrix": self.matrix,
+            "producer": TRANSFER.PRODUCER, "run_id": 123, "run_attempt": 1, "matrix": self.matrix,
             "admitted_source_sha": source, "input_fingerprint": fingerprint,
             "repository_id": 7, "head_repository_id": 7,
             "origin_run_id": 123, "origin_run_attempt": 1,
@@ -104,6 +104,16 @@ class ReleaseArtifactTests(unittest.TestCase):
                            ("head_repository_id", 8), ("matrix", {"os": "macos-15", "run_catalog": False})):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 TRANSFER.validate_envelope(Api(), envelope, **{**kwargs, key: value})
+
+    def test_debug_producer_namespace_and_lane_are_independent(self):
+        matrix = self.matrix
+        self.assertNotEqual(TRANSFER.archive_name(123, 1, matrix),
+                            TRANSFER.archive_name(123, 1, matrix, "build-tui-debug"))
+        self.assertNotEqual(TRANSFER.envelope_name(123, 1, matrix),
+                            TRANSFER.envelope_name(123, 1, matrix, "build-tui-debug"))
+        with self.assertRaises(ValueError):
+            TRANSFER.archive_name(123, 1, {"os": "macos-15", "run_catalog": False},
+                                  "build-tui-debug")
 
     def test_pack_restore_exact_binary_and_reject_tampering(self):
         with tempfile.TemporaryDirectory() as temp:

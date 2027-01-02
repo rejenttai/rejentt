@@ -614,13 +614,17 @@ def load_registry(repo_root: Path) -> dict:
                 if any(not isinstance(key, str) or key not in lane_keys for key in overrides):
                     raise ValueError(f"unknown matrix lane input override for {full_id}")
                 for key, override in overrides.items():
-                    if not isinstance(override, dict) or set(override) - {"include", "exclude"}:
+                    if not isinstance(override, dict) or set(override) - {"include", "exclude", "omit_inputs_from"}:
                         raise ValueError(f"invalid matrix lane input override for {full_id}[{key}]")
                     for field in ("include", "exclude"):
                         patterns = override.get(field, [])
                         if (not isinstance(patterns, list)
                                 or any(not _safe_input_glob(pattern) for pattern in patterns)):
                             raise ValueError(f"invalid {field} inputs for {full_id}[{key}]")
+                    omit = override.get("omit_inputs_from", [])
+                    if (not isinstance(omit, list) or any(not isinstance(value, str) for value in omit)
+                            or len(omit) != len(set(omit)) or not set(omit).issubset(spec["inputs_from"])):
+                        raise ValueError(f"invalid omitted lane inputs for {full_id}[{key}]")
             if "matrix_output" in spec and not isinstance(spec["matrix_output"], str):
                 raise ValueError(f"invalid dynamic matrix output for {full_id}")
             _validate_matrix_contract(workflow_directory / workflow_name, workflow_name, job_id, spec)
@@ -886,6 +890,7 @@ def _job_instances(registry: dict) -> dict[str, dict]:
                 instance_ids.append(full_id)
                 instances[full_id] = {**bases[base_id], "base_id": base_id,
                                       "matrix": lane, "dependencies": set(),
+                                      "omit_inputs_from": lane_inputs.get("omit_inputs_from", []),
                                       "effective_inputs": [
                                           *spec["inputs"], *lane_inputs.get("include", []),
                                       ],
@@ -912,6 +917,14 @@ def _job_instances(registry: dict) -> dict[str, dict]:
                 target for target in targets
                 if instances[target]["matrix"] == job["matrix"] and job["matrix"] is not None
             ]
+            if dependency in job["omit_inputs_from"]:
+                if matching_lane or any(
+                    not isinstance(instances[target]["matrix"], dict)
+                    or set(instances[target]["matrix"]) != set(job["matrix"] or {})
+                    for target in targets
+                ):
+                    raise ValueError(f"cannot omit an applicable producer lane for {full_id}")
+                continue
             job["input_dependencies"].update(matching_lane or targets)
     return instances
 

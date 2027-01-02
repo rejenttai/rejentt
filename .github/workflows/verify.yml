@@ -38,6 +38,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      tui_debug_matrix: ${{ steps.plan.outputs.tui_debug_matrix }}
       platforms: ${{ steps.plan.outputs.platforms }}
       scope: ${{ steps.plan.outputs.scope }}
       platforms_required: ${{ steps.plan.outputs.platforms_required }}
@@ -113,6 +114,7 @@ jobs:
               matrix = [{"os": "ubuntu-22.04", "run_catalog": False}]
           outputs = {
               "matrix": json.dumps({"include": matrix}, separators=(",", ":")),
+              "tui_debug_matrix": json.dumps({"include": plan["tui_debug_matrix"]}, separators=(",", ":")),
               "platforms": json.dumps(plan["platforms"], separators=(",", ":")),
               "scope": plan["scope"],
               "platforms_required": str(bool(plan["platforms"])).lower(),
@@ -1224,8 +1226,175 @@ jobs:
           EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
         run: |
           echo "TUI contract verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+  build-tui-debug:
+    needs: plan-platforms
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.platforms_required == 'true' &&
+      needs.plan-platforms.outputs.run_tui == 'true'
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 240 || 180 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-platforms.outputs.tui_debug_matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: verify.yml
+          job: build-tui-debug
+          matrix-json: ${{ toJSON(matrix) }}
+      - name: Validate reusable TUI debug build evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: build-tui-debug
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
+      - name: Record TUI debug build attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: build-tui-debug
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Build the headless CLI for the OpenTUI runtime smoke
+        id: tui_headless_cli_build
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_tui == 'true')
+        run: cargo build --locked --bin rejentt
+      - name: Verify the shared runtime in the no-video OpenTUI companion
+        id: linux_tui_debug_bundle
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_tui == 'true')
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_CLIPPY_OPENTUI=1
+          mkdir -p "$RUNNER_TEMP/ci-tui-debug-stage"
+          bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/ci-tui-debug-stage/opentui-debug-bundle" debug
+      - name: Build the selected Windows OpenTUI debug bundle
+        id: windows_debug_bundle_build
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Windows'
+        timeout-minutes: 60
+        run: |
+          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = Join-Path $env:RUNNER_TEMP 'ci-tui-debug-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $debug = Join-Path $stage 'opentui-windows-debug-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          Copy-Item -LiteralPath $probe -Destination (Join-Path $stage 'tui_windows_key_probe.exe') -ErrorAction Stop
+      - name: Require selected TUI debug build steps executed
+        if: steps.ci-evidence.outputs.action != 'reused' && always()
+        env:
+          CI_COMPONENT: tui-build
+          RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
+          RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
+          RELEASE_QUALIFICATION: 'false'
+          STEP_OUTCOMES: >-
+            {
+              "tui_headless_cli_build": "${{ steps.tui_headless_cli_build.outcome }}",
+              "linux_tui_debug_bundle": "${{ steps.linux_tui_debug_bundle.outcome }}",
+              "windows_debug_bundle_build": "${{ steps.windows_debug_bundle_build.outcome }}"
+            }
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/check-ci-step-selection.py
+      - name: Pack exact TUI debug output
+        id: archive
+        if: steps.ci-evidence.outputs.action == 'execute'
+        shell: bash
+        run: |
+          sha=$(python3 -B scripts/ci_artifact_transfer.py pack --stage "$RUNNER_TEMP/ci-tui-debug-stage" --archive "$RUNNER_TEMP/tui-debug-candidate.tar.gz")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Upload immutable TUI debug build artifact
+        id: upload
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tui-debug-build-archive-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/tui-debug-candidate.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Seal exact TUI debug producer envelope
+        id: seal
+        shell: bash
+        env:
+          MATRIX_JSON: ${{ toJSON(matrix) }}
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          PRODUCER_FINGERPRINT: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+          REUSED_ARTIFACTS: ${{ steps.ci-evidence.outputs.output-artifacts }}
+          ARCHIVE_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARCHIVE_SHA: ${{ steps.archive.outputs.sha }}
+          ORIGIN_RUN: ${{ steps.ci-evidence.outputs.origin-run-id }}
+          ORIGIN_ATTEMPT: ${{ steps.ci-evidence.outputs.origin-run-attempt }}
+        run: python3 -B scripts/ci_artifact_transfer.py seal --producer build-tui-debug --envelope "$RUNNER_TEMP/tui-debug-envelope.json" >> "$GITHUB_OUTPUT"
+      - name: Upload lane-specific producer envelope
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tui-debug-build-envelope-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/tui-debug-envelope.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Record successful TUI debug build verification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: build-tui-debug
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+          output-artifacts-json: ${{ steps.seal.outputs.output_artifacts_json }}
+      - name: Report TUI debug build verification state
+        if: always()
+        shell: bash
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "TUI debug build verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
   verify-tui-runtime:
-    needs: [plan-platforms, verify-platforms]
+    needs: [plan-platforms, verify-platforms, build-tui-debug]
     if: >-
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
       needs.plan-platforms.outputs.platforms_required == 'true' &&
@@ -1260,6 +1429,34 @@ jobs:
           workflow: verify.yml
           job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
+      - name: Locate exact successful TUI debug producer lane
+        if: runner.os != 'macOS'
+        id: producer
+        shell: bash
+        env:
+          MATRIX_JSON: ${{ toJSON(matrix) }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci_artifact_transfer.py locate --producer build-tui-debug >> "$GITHUB_OUTPUT"
+      - name: Download exact producer envelope
+        if: runner.os != 'macOS'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.producer.outputs.artifact_id }}
+          run-id: ${{ github.run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tui-debug-envelope
+          merge-multiple: true
+      - name: Verify immutable TUI debug build identity and environment
+        if: runner.os != 'macOS'
+        id: candidate
+        shell: bash
+        env:
+          MATRIX_JSON: ${{ toJSON(matrix) }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PRODUCER_ATTEMPT: ${{ steps.producer.outputs.producer_attempt }}
+        run: |
+          python3 -B scripts/ci_artifact_transfer.py validate --producer build-tui-debug --envelope "$RUNNER_TEMP/tui-debug-envelope/tui-debug-envelope.json" --producer-attempt "$PRODUCER_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Validate reusable TUI runtime evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -1268,8 +1465,9 @@ jobs:
           job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+          input-artifacts-json: ${{ steps.candidate.outputs.output_artifacts_json || '{}' }}
       - name: Cache Cargo registry and build artifacts
-        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        if: runner.os == 'macOS' && steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -1290,41 +1488,44 @@ jobs:
           job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Build the headless CLI for the OpenTUI runtime smoke
-        id: tui_headless_cli_build
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
-        run: cargo build --locked --bin rejentt
-      - name: Verify the shared runtime in the no-video OpenTUI companion
-        id: linux_tui_runtime
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux' && needs.plan-platforms.outputs.run_tui == 'true')
-        timeout-minutes: 45
+          input-artifacts-json: ${{ steps.candidate.outputs.output_artifacts_json || '{}' }}
+      - name: Download exact immutable TUI debug archive
+        if: runner.os != 'macOS' && steps.ci-evidence.outputs.action == 'execute'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.candidate.outputs.artifact_id }}
+          run-id: ${{ steps.candidate.outputs.artifact_run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tui-debug-archive
+          merge-multiple: true
+      - name: Restore exact producer binaries without recompilation
+        id: restore_tui_debug_build
+        if: runner.os != 'macOS' && steps.ci-evidence.outputs.action == 'execute'
         shell: bash
+        env:
+          ARCHIVE_SHA: ${{ steps.candidate.outputs.archive_sha }}
         run: |
           set -euo pipefail
-          cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
-          export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
-          export REJENTT_CLIPPY_OPENTUI=1
-          bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-debug-bundle" debug
-          python3 -B scripts/qualify-realtime-workstream.py "$RUNNER_TEMP/opentui-debug-bundle/rejentt"
-      - name: Build the selected Windows OpenTUI debug bundle
-        id: windows_debug_bundle_build
-        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Windows'
-        timeout-minutes: 60
-        run: |
-          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $debug = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python3 -B scripts/ci_artifact_transfer.py restore --archive "$RUNNER_TEMP/tui-debug-archive/tui-debug-candidate.tar.gz" --stage "$RUNNER_TEMP/tui-debug-transfer" --sha "$ARCHIVE_SHA"
+      - name: Build the headless CLI for the OpenTUI runtime smoke
+        id: tui_headless_cli_build
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'macOS' && needs.plan-platforms.outputs.run_tui == 'true')
+        run: cargo build --locked --bin rejentt
+      - name: Verify the restored native Linux OpenTUI runtime
+        id: linux_tui_runtime
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        timeout-minutes: 45
+        shell: bash
+        run: python3 -B scripts/qualify-realtime-workstream.py "$RUNNER_TEMP/tui-debug-transfer/opentui-debug-bundle/rejentt"
       - name: Verify installed OpenTUI Windows x64 MSRV chat and console restoration
         id: windows_tui_preview
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
         timeout-minutes: 50
         run: |
-          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          $stage = Join-Path $env:RUNNER_TEMP 'tui-debug-transfer'
+          $bundle = Join-Path $stage 'opentui-windows-debug-bundle'
+          $probe = Join-Path $stage 'tui_windows_key_probe.exe'
           python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify selected tui checks executed
@@ -1338,7 +1539,7 @@ jobs:
             {
               "tui_headless_cli_build": "${{ steps.tui_headless_cli_build.outcome }}",
               "linux_tui_runtime": "${{ steps.linux_tui_runtime.outcome }}",
-              "windows_debug_bundle_build": "${{ steps.windows_debug_bundle_build.outcome }}",
+              "restore_tui_debug_build": "${{ steps.restore_tui_debug_build.outcome }}",
               "windows_tui_preview": "${{ steps.windows_tui_preview.outcome }}"
             }
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/check-ci-step-selection.py
@@ -1351,6 +1552,7 @@ jobs:
           job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+          input-artifacts-json: ${{ steps.candidate.outputs.output_artifacts_json || '{}' }}
       - name: Report TUI runtime verification state
         if: always()
         shell: bash
@@ -2137,7 +2339,7 @@ jobs:
     # Keep one exact required check identity on Draft and ready PRs.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, verify-platforms, verify-platform-tests, verify-app-server, verify-platform-native, verify-native-adapters, verify-tui-contract, verify-tui-runtime, build-release-package, verify-release-package, verify-model-catalog, verify-integrity, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
+    needs: [plan-platforms, verify-platforms, verify-platform-tests, verify-app-server, verify-platform-native, verify-native-adapters, verify-tui-contract, build-tui-debug, verify-tui-runtime, build-release-package, verify-release-package, verify-model-catalog, verify-integrity, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -654,9 +654,12 @@
           ],
           "depends_on": [
             "plan-platforms",
-            "verify-platforms"
+            "verify-platforms",
+            "build-tui-debug"
           ],
-          "inputs_from": [],
+          "inputs_from": [
+            "build-tui-debug"
+          ],
           "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
           "toolchain": "rust-stable+python3.12",
           "check_name": "verify-tui-runtime ({matrix.os}, {matrix.run_catalog})",
@@ -716,6 +719,9 @@
                 "src/tools/process/host/windows*",
                 "src/tools/workspace_safety/platform/windows*",
                 "tests/full_access_windows_cli.rs"
+              ],
+              "omit_inputs_from": [
+                "build-tui-debug"
               ]
             }
           },
@@ -846,7 +852,8 @@
             "verify-app-server",
             "verify-native-adapters",
             "verify-tui-contract",
-            "build-release-package"
+            "build-release-package",
+            "build-tui-debug"
           ],
           "inputs_from": [],
           "runner": "ubuntu-latest",
@@ -1128,6 +1135,87 @@
             "scripts/verify-native-test.sh",
             "scripts/measure-workstream-frames.py",
             "scripts/measure-workstream-pair.sh"
+          ]
+        },
+        "build-tui-debug": {
+          "selection": "impact",
+          "build_cache": "shared",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "docs/third-party-licenses.md",
+            "snapshots/models-dev/api.json",
+            "snapshots/models-dev/metadata.json"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest",
+          "toolchain": "rust-stable+python3.12",
+          "check_name": "build-tui-debug ({matrix.os}, {matrix.run_catalog})",
+          "matrix_output": "tui_debug_matrix",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04",
+              "run_catalog": true
+            },
+            {
+              "os": "windows-latest",
+              "run_catalog": false
+            }
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04,run_catalog=true": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*"
+              ]
+            }
+          },
+          "planner_output": "run_tui",
+          "exclude_inputs": [
+            "scripts/qualify-realtime-workstream.py",
+            "scripts/smoke-portable-bundle.py"
           ]
         }
       }

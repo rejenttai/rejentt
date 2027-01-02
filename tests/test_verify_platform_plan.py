@@ -465,7 +465,7 @@ class AggregateGateTests(unittest.TestCase):
             outcomes={
                 "tui_dependency_boundary": "success",
                 "tui_interactive_host": "success",
-                "windows_debug_bundle_build": "success",
+                "restore_tui_debug_build": "success",
                 "windows_tui_preview": "skipped",
             },
         )
@@ -479,12 +479,12 @@ class AggregateGateTests(unittest.TestCase):
 
         cases = (
             ("Linux", "tui", True, False, False, {
-                "tui_dependency_boundary": "success", "tui_headless_cli_build": "success",
+                "tui_dependency_boundary": "success", "restore_tui_debug_build": "success",
                 "tui_interactive_host": "success", "linux_tui_runtime": "success",
             }, []),
             ("Windows", "tui", True, False, False, {
                 "tui_dependency_boundary": "success", "tui_interactive_host": "success",
-                "windows_debug_bundle_build": "success", "windows_tui_preview": "skipped",
+                "restore_tui_debug_build": "success", "windows_tui_preview": "skipped",
             }, ["windows_tui_preview"]),
             ("Linux", "release", False, True, True, {
                 "tui_dependency_boundary": "success", "restore_release_build": "success",

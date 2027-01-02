@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transfer exact release build outputs using the shared CI evidence authority."""
+"""Transfer exact registered build outputs using the shared CI evidence authority."""
 from __future__ import annotations
 
 import argparse
@@ -21,6 +21,10 @@ from ci_job_plan import fingerprint_jobs, load_registry
 
 WORKFLOW = "verify.yml"
 PRODUCER = "build-release-package"
+PRODUCERS = {
+    PRODUCER: ("release-build", "release-candidate"),
+    "build-tui-debug": ("tui-debug-build", "tui-debug-candidate"),
+}
 MAX_ARCHIVE_BYTES = 2 * 1024**3
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -31,29 +35,33 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def lane_identity(matrix: dict) -> str:
+def lane_identity(matrix: dict, producer: str = PRODUCER) -> str:
     if set(matrix) != {"os", "run_catalog"} or matrix["os"] not in {
         "ubuntu-22.04", "windows-latest", "macos-15"
     } or type(matrix["run_catalog"]) is not bool or matrix["run_catalog"] != (
         matrix["os"] == "ubuntu-22.04"
     ):
         raise ValueError("invalid release build lane")
+    if producer not in PRODUCERS or (producer == "build-tui-debug" and matrix["os"] == "macos-15"):
+        raise ValueError("invalid producer lane")
     return matrix["os"]
 
 
-def envelope_name(run_id: int, attempt: int, matrix: dict) -> str:
-    return f"release-build-envelope-{run_id}-{attempt}-{lane_identity(matrix)}"
+def envelope_name(run_id: int, attempt: int, matrix: dict, producer: str = PRODUCER) -> str:
+    prefix = PRODUCERS[producer][0]
+    return f"{prefix}-envelope-{run_id}-{attempt}-{lane_identity(matrix, producer)}"
 
 
-def archive_name(run_id: int, attempt: int, matrix: dict) -> str:
-    return f"release-build-archive-{run_id}-{attempt}-{lane_identity(matrix)}"
+def archive_name(run_id: int, attempt: int, matrix: dict, producer: str = PRODUCER) -> str:
+    prefix = PRODUCERS[producer][0]
+    return f"{prefix}-archive-{run_id}-{attempt}-{lane_identity(matrix, producer)}"
 
 
-def producer_facts(root: Path, matrix: dict) -> tuple[str, str, str]:
-    lane_identity(matrix)
+def producer_facts(root: Path, matrix: dict, producer: str = PRODUCER) -> tuple[str, str, str]:
+    lane_identity(matrix, producer)
     registry = load_registry(root)
-    spec = registry["workflows"][WORKFLOW]["jobs"][PRODUCER]
-    job_id = f"{WORKFLOW}::{PRODUCER}{_matrix_suffix(matrix)}"
+    spec = registry["workflows"][WORKFLOW]["jobs"][producer]
+    job_id = f"{WORKFLOW}::{producer}{_matrix_suffix(matrix)}"
     fingerprint = fingerprint_jobs(root, registry)[job_id]
     environment = environment_fingerprint(runner_facts(
         runner=spec["runner"], toolchain=spec["toolchain"], matrix=matrix,
@@ -76,7 +84,8 @@ def exact_artifact(artifact: dict, *, run_id: int, repository_id: int,
 
 
 def locate_envelope(api, *, run_id: int, attempt: int, repository_id: int,
-                    head_repository_id: int, matrix: dict, check_name: str) -> tuple[int, int]:
+                    head_repository_id: int, matrix: dict, check_name: str,
+                    producer: str = PRODUCER) -> tuple[int, int]:
     """Find the latest producer attempt; a failed later attempt forbids older reuse."""
     for candidate in range(attempt, 0, -1):
         response = api.get(f"actions/runs/{run_id}/attempts/{candidate}/jobs?per_page=100")
@@ -93,7 +102,7 @@ def locate_envelope(api, *, run_id: int, attempt: int, repository_id: int,
         producer_attempt = matches[0].get("run_attempt", candidate)
         if type(producer_attempt) is not int or not 1 <= producer_attempt <= candidate:
             raise ValueError("producer job attempt is invalid")
-        name = envelope_name(run_id, producer_attempt, matrix)
+        name = envelope_name(run_id, producer_attempt, matrix, producer)
         data = api.get(f"actions/runs/{run_id}/artifacts?" + urlencode({"name": name}))
         artifacts = data.get("artifacts")
         if not isinstance(artifacts, list) or len(artifacts) != 1 or data.get("total_count") != 1:
@@ -156,18 +165,21 @@ def restore(archive: Path, target: Path, expected_sha: str):
 
 def validate_envelope(api, envelope: dict, *, run_id: int, attempt: int,
                       repository_id: int, head_repository_id: int, matrix: dict,
-                      source_sha: str, fingerprint: str, environment: str) -> dict:
+                      source_sha: str, fingerprint: str, environment: str,
+                      producer: str = PRODUCER) -> dict:
+    lane_identity(matrix, producer)
+    output_key = PRODUCERS[producer][1]
     expected = {
-        "run_id": run_id, "run_attempt": attempt, "matrix": matrix,
+        "producer": producer, "run_id": run_id, "run_attempt": attempt, "matrix": matrix,
         "admitted_source_sha": source_sha, "input_fingerprint": fingerprint,
         "repository_id": repository_id, "head_repository_id": head_repository_id,
     }
     if any(envelope.get(key) != value for key, value in expected.items()):
         raise ValueError("producer envelope is not bound to this exact run, input and lane")
     outputs = envelope.get("output_artifacts")
-    if not isinstance(outputs, dict) or set(outputs) != {"release-candidate"}:
+    if not isinstance(outputs, dict) or set(outputs) != {output_key}:
         raise ValueError("producer archive pointer is unavailable")
-    candidate = outputs["release-candidate"]
+    candidate = outputs[output_key]
     if (not isinstance(candidate, dict) or type(candidate.get("artifact_id")) is not int
             or candidate["artifact_id"] < 1
             or not isinstance(candidate.get("archive_sha"), str)
@@ -189,7 +201,7 @@ def validate_envelope(api, envelope: dict, *, run_id: int, attempt: int,
     if exact_artifact(
         artifact, run_id=origin_run, repository_id=repository_id,
         head_repository_id=origin_repo,
-        name=archive_name(origin_run, origin_attempt, matrix),
+        name=archive_name(origin_run, origin_attempt, matrix, producer),
     ) != candidate["artifact_id"]:
         raise ValueError("release archive ID differs from the immutable pointer")
     if origin_run != run_id:
@@ -207,7 +219,7 @@ def validate_envelope(api, envelope: dict, *, run_id: int, attempt: int,
         inventory = jobs.get("jobs")
         if not isinstance(inventory, list) or len(inventory) != jobs.get("total_count"):
             raise ValueError("original release producer job inventory is incomplete")
-        check = _check_name("build-release-package ({matrix.os}, {matrix.run_catalog})", matrix)
+        check = _check_name(producer + " ({matrix.os}, {matrix.run_catalog})", matrix)
         matching = [job for job in inventory if job.get("name") == check]
         if (len(matching) != 1 or matching[0].get("status") != "completed"
                 or matching[0].get("conclusion") != "success"
@@ -220,6 +232,7 @@ def validate_envelope(api, envelope: dict, *, run_id: int, attempt: int,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("pack", "restore", "seal", "locate", "validate"))
+    parser.add_argument("--producer", choices=tuple(PRODUCERS), default=PRODUCER)
     parser.add_argument("--stage", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--sha")
@@ -235,7 +248,7 @@ def main() -> int:
             return 0
         env = os.environ
         matrix = json.loads(env["MATRIX_JSON"])
-        lane_identity(matrix)
+        lane_identity(matrix, args.producer)
         run_id, attempt = int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"])
         repository_id = int(env["GITHUB_REPOSITORY_ID"])
         payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
@@ -245,7 +258,7 @@ def main() -> int:
         source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         if source != env["GITHUB_SHA"]:
             raise ValueError("release artifact checkout is not exact")
-        fingerprint, environment, check_name = producer_facts(root, matrix)
+        fingerprint, environment, check_name = producer_facts(root, matrix, args.producer)
         if args.command == "seal":
             if env["PRODUCER_FINGERPRINT"] != fingerprint:
                 raise ValueError("release producer inputs changed after planning")
@@ -253,7 +266,7 @@ def main() -> int:
             if not reused and env["EVIDENCE_STATE"] != "execute":
                 raise ValueError("release build evidence state unavailable")
             outputs = json.loads(env["REUSED_ARTIFACTS"]) if reused else {
-                "release-candidate": {
+                PRODUCERS[args.producer][1]: {
                     "artifact_id": int(env["ARCHIVE_ID"]),
                     "archive_sha": env["ARCHIVE_SHA"],
                     "environment_sha": environment,
@@ -261,7 +274,7 @@ def main() -> int:
                 }
             }
             envelope = {
-                "run_id": run_id, "run_attempt": attempt, "matrix": matrix,
+                "producer": args.producer, "run_id": run_id, "run_attempt": attempt, "matrix": matrix,
                 "admitted_source_sha": source, "input_fingerprint": fingerprint,
                 "repository_id": repository_id, "head_repository_id": head_repository_id,
                 "origin_run_id": int(env["ORIGIN_RUN"]) if reused else run_id,
@@ -276,6 +289,7 @@ def main() -> int:
             artifact_id, producer_attempt = locate_envelope(
                 api, run_id=run_id, attempt=attempt, repository_id=repository_id,
                 head_repository_id=head_repository_id, matrix=matrix, check_name=check_name,
+                producer=args.producer,
             )
             print(f"artifact_id={artifact_id}\nproducer_attempt={producer_attempt}")
             return 0
@@ -283,7 +297,7 @@ def main() -> int:
             api, json.loads(args.envelope.read_text()), run_id=run_id,
             attempt=args.producer_attempt, repository_id=repository_id,
             head_repository_id=head_repository_id, matrix=matrix, source_sha=source,
-            fingerprint=fingerprint, environment=environment,
+            fingerprint=fingerprint, environment=environment, producer=args.producer,
         )
         for key, value in validated.items():
             print(f"{key}=" + (json.dumps(value, separators=(",", ":"))

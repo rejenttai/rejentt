@@ -22,7 +22,10 @@ class SelectedStepTests(unittest.TestCase):
         release = workflow.split("  verify-release-package:\n", 1)[1].split(
             "  verify-scoped-network-native:\n", 1
         )[0]
-        self.assertIn("id: windows_debug_bundle_build", runtime)
+        debug_producer = workflow.split("  build-tui-debug:\n", 1)[1].split("  verify-tui-runtime:\n", 1)[0]
+        self.assertIn("id: windows_debug_bundle_build", debug_producer)
+        self.assertNotIn("windows_debug_bundle_build", runtime)
+        self.assertIn("restore_tui_debug_build", runtime)
         self.assertIn("windows_tui_preview", runtime)
         self.assertNotIn("windows_release_bundle_build", runtime)
         self.assertIn("id: windows_release_bundle_build", producer)
@@ -37,7 +40,7 @@ class SelectedStepTests(unittest.TestCase):
             "tui_interactive_host": "success",
         }
         tui = {
-            "windows_debug_bundle_build": "success",
+            "restore_tui_debug_build": "success",
             "windows_tui_preview": "success",
         }
         release = {

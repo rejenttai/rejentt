@@ -10,15 +10,20 @@ def expected_steps(platform, *, component, release_qualification):
     if component == "tui-contract":
         if platform in {"Linux", "Windows", "macOS"}:
             return {"tui_dependency_boundary": True, "tui_interactive_host": True}
+    elif component == "tui-build":
+        if platform == "Linux":
+            return {"tui_headless_cli_build": True, "linux_tui_debug_bundle": True}
+        if platform == "Windows":
+            return {"windows_debug_bundle_build": True}
     elif component == "tui":
         if platform == "Linux":
             return {
-                "tui_headless_cli_build": True,
+                "restore_tui_debug_build": True,
                 "linux_tui_runtime": True,
             }
         if platform == "Windows":
             return {
-                "windows_debug_bundle_build": True,
+                "restore_tui_debug_build": True,
                 "windows_tui_preview": True,
             }
         if platform == "macOS":
@@ -61,7 +66,7 @@ def expected_steps(platform, *, component, release_qualification):
 def validate(platform, *, component, run_tui, run_release,
              release_qualification, outcomes):
     failures = []
-    requested = run_tui if component in {"tui", "tui-contract"} else run_release if component in {"release", "release-build"} else False
+    requested = run_tui if component in {"tui", "tui-build", "tui-contract"} else run_release if component in {"release", "release-build"} else False
     if not requested:
         return ["component is not selected by the planner"]
     for name, required in expected_steps(
