@@ -1,0 +1,45 @@
+name: Compute trusted Cargo build cache key
+description: Bind reusable Cargo targets to registered build inputs and exact runner facts
+inputs:
+  workflow:
+    description: Registered workflow filename
+    required: true
+  job:
+    description: Registered job identifier
+    required: true
+  matrix-json:
+    description: Exact matrix lane as JSON
+    required: false
+    default: '{}'
+outputs:
+  key:
+    description: Complete source and environment scoped Cargo cache key
+    value: ${{ steps.key.outputs.key }}
+  cacheable:
+    description: Whether exact hosted runner facts permit cross-run cache reuse
+    value: ${{ steps.key.outputs.cacheable }}
+runs:
+  using: composite
+  steps:
+    - name: Fingerprint registered build inputs and runner environment
+      id: key
+      shell: bash
+      env:
+        WORKFLOW_FILE: ${{ inputs.workflow }}
+        JOB_ID: ${{ inputs.job }}
+        MATRIX_JSON: ${{ inputs.matrix-json }}
+      run: |
+        set -euo pipefail
+        python_bin="$(command -v python3 || command -v python)"
+        result=$("$python_bin" -B scripts/ci_evidence.py cache-key \
+          --root . \
+          --workflow "$WORKFLOW_FILE" \
+          --job "$JOB_ID" \
+          --matrix-json "$MATRIX_JSON")
+        RESULT_JSON="$result" "$python_bin" - <<'PYTHON' >> "$GITHUB_OUTPUT"
+        import json
+        import os
+        result = json.loads(os.environ["RESULT_JSON"])
+        print("cacheable=" + str(result["cacheable"]).lower())
+        print("key=" + (result.get("key") or ""))
+        PYTHON

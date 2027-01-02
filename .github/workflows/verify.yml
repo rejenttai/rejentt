@@ -191,6 +191,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.94.1
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: verify.yml
+          job: qualify-managed-connect
+          matrix-json: '{}'
+      - name: Restore compatible Cargo build artifacts
+        if: steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Prepare pinned compiler and first-party fixed runner
         shell: bash
         run: |
@@ -311,7 +331,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - name: Install Linux native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: verify.yml
+          job: verify-model-catalog
+          matrix-json: '{}'
+      - name: Validate reusable model and Python suite evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-model-catalog
+          token: ${{ github.token }}
       - name: Restore platform Cargo build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -320,14 +359,9 @@ jobs:
             ~/.cargo/git/db
             target
             examples/opentui-shell/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
-      - name: Validate reusable model and Python suite evidence
-        id: ci-evidence
-        uses: ./.github/actions/ci-evidence-check
-        with:
-          workflow: verify.yml
-          job: verify-model-catalog
-          token: ${{ github.token }}
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record model and Python suite execution attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -336,11 +370,6 @@ jobs:
           workflow: verify.yml
           job: verify-model-catalog
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Install Linux native build prerequisites
-        if: steps.ci-evidence.outputs.action != 'reused'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Verify pinned model catalog input
         if: steps.ci-evidence.outputs.action != 'reused'
         run: |
@@ -392,16 +421,13 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            examples/opentui-shell/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+          workflow: verify.yml
+          job: verify-platforms
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Validate reusable platform verification evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -410,6 +436,19 @@ jobs:
           job: verify-platforms
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record platform verification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -474,16 +513,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Install Linux test prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            examples/opentui-shell/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+          workflow: verify.yml
+          job: verify-platform-tests
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Validate reusable platform test evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -492,6 +533,19 @@ jobs:
           job: verify-platform-tests
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record platform test attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -501,11 +555,6 @@ jobs:
           job: verify-platform-tests
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Install Linux test prerequisites
-        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Prepare Linux Bubblewrap test helper
         if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
         timeout-minutes: 10
@@ -561,16 +610,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Install Linux App Server prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            examples/opentui-shell/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+          workflow: verify.yml
+          job: verify-app-server
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Validate reusable App Server evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -579,6 +630,19 @@ jobs:
           job: verify-app-server
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record App Server verification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -588,11 +652,6 @@ jobs:
           job: verify-app-server
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Install Linux App Server prerequisites
-        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Prepare Linux Bubblewrap App Server helper
         if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
         timeout-minutes: 10
@@ -651,16 +710,18 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Install Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            examples/opentui-shell/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+          workflow: verify.yml
+          job: verify-platform-native
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Select and fingerprint platform-native checks
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -669,6 +730,19 @@ jobs:
           job: verify-platform-native
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record platform-native verification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -678,11 +752,6 @@ jobs:
           job: verify-platform-native
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Install Linux native build prerequisites
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Prepare Linux Bubblewrap test helpers
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -972,16 +1041,18 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Install Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            examples/opentui-shell/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+          workflow: verify.yml
+          job: verify-tui-runtime
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Validate reusable TUI runtime evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -990,6 +1061,19 @@ jobs:
           job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record TUI runtime verification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -999,11 +1083,6 @@ jobs:
           job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Install Linux native build prerequisites
-        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Build the headless CLI for the OpenTUI runtime smoke
         id: tui_headless_cli_build
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
@@ -1112,16 +1191,18 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Install Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            examples/opentui-shell/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+          workflow: verify.yml
+          job: verify-release-package
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Validate reusable release package evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -1130,6 +1211,19 @@ jobs:
           job: verify-release-package
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record release package verification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -1139,11 +1233,6 @@ jobs:
           job: verify-release-package
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Install Linux native build prerequisites
-        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Verify that TUI dependencies remain opt-in
         id: tui_dependency_boundary
         if: steps.ci-evidence.outputs.action != 'reused'
@@ -1360,6 +1449,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - name: Install scoped-network native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: verify.yml
+          job: verify-scoped-network-native
+          matrix-json: '{}'
       - name: Validate reusable scoped-network qualification evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -1367,6 +1467,19 @@ jobs:
           workflow: verify.yml
           job: verify-scoped-network-native
           token: ${{ github.token }}
+      - name: Restore compatible Cargo build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record scoped-network qualification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -1397,8 +1510,6 @@ jobs:
             exit 1
           fi
           systemd-run --user --scope --collect /bin/true
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
           if ! /usr/bin/bwrap --unshare-user --unshare-net --ro-bind / / /bin/true; then
             echo "::error::Runner cannot create an unprivileged Bubblewrap network namespace."
             exit 1
@@ -1516,6 +1627,26 @@ jobs:
         run: '"REJENTT_NATIVE_JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
       - name: Install x64 Rust target for native Windows MXC qualification
         run: rustup target add x86_64-pc-windows-msvc
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: verify.yml
+          job: verify-windows-native-mxc
+          matrix-json: '{}'
+      - name: Restore compatible Cargo build artifacts
+        if: steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Build the CLI MXC wrapper and integrated x64 native fixture
         timeout-minutes: 100
         shell: pwsh

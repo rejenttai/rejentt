@@ -23,6 +23,10 @@ requires every registered Verify job to be represented there. Every multi-job
 workflow declares one aggregate gate that preserves the workflow's trigger and
 depends on all registered sibling jobs; a new job cannot silently bypass a
 stable gate.
+Every registered job declares whether it uses shared build cache, requires a
+fresh build, or produces no build output. A cached job must use the shared
+input/environment key, and direct Cargo build/test commands cannot be silently
+registered as having no build cache policy.
 Reusable impact jobs must use the shared evidence-check action, and manual
 Verify jobs must register their authorization input. Duplicate registry keys
 fail validation.
@@ -120,12 +124,15 @@ This checkpoint does not yet satisfy every acceptance item. MSRV has five
 independently evidenced suite lanes. Verify separates formatting, all-target
 compilation and Clippy; general Rust tests and documentation examples; App
 Server checks; model/Python; integrity; TUI runtime; release/package; and
-native host suites. Core Verify jobs still exchange Cargo target caches rather
-than immutable build artifacts with producer provenance. The installation
-build/test path does use a checksummed, provenance-bound artifact. Several
-native and package groups also remain one retry unit per platform lane, so
-their test-level decomposition remains to be reviewed. The PR stays Draft
-until those applicable requirements and the independent review are complete.
+native host suites. The shared build key now covers 15 cache steps across
+Verify, MSRV, Coverage, installation and OpenTUI qualification. Native
+resource qualification remains a separately authorized fresh build. GitHub
+cache objects are not individually inventoried as immutable
+build artifacts in evidence receipts. The installation build/test path does
+use a checksummed, provenance-bound artifact. Several native and
+package groups also remain one retry unit per platform lane, so their
+test-level decomposition remains to be reviewed. The PR stays Draft until
+those applicable requirements and the independent review are complete.
 
 Draft and ready PRs use the same exact change-impact plan and stable required
 check identities. MSRV, Coverage, CodeQL and installation run automatically
@@ -136,11 +143,23 @@ Moving a PR to Ready for Review and changing its base or head recomputes the
 exact diff. Release-profile and native resource qualification remain
 comprehensive and preserve their existing manual authorization.
 
-The existing Cargo cache remains keyed by locked dependencies and platform.
-The installation build is split from installation testing, and failed jobs can
-be rerun without intentionally rebuilding a compatible producer artifact.
-Evidence retention is 30 days by default; security audit and CodeQL evidence
-uses a 24-hour limit. Runner-image or toolchain changes invalidate reuse.
+The 15 current Cargo target cache steps use a fingerprint of every tracked
+file except paths explicitly classified as non-verification inputs, plus the
+hosted runner image, compiler, Python and installed Linux package fingerprints.
+Linux build prerequisites are installed before either cache or evidence
+identity is computed. Cache archives are restored only after the evidence
+lookup decides that the job must execute. New and unknown tracked inputs
+therefore invalidate the key automatically. Every shared Cargo cache uses the
+same registry-declared path set, so identical keys always describe compatible
+archive contents. Jobs on a compatible runner can
+restore the same cache, and source or environment changes select a different
+cache key. A cache hit only supplies build files; it never grants verification
+evidence or a PASS. The installation build is split from installation testing,
+and failed jobs can be rerun without intentionally rebuilding a compatible
+producer artifact. Evidence retention is 30 days by default; security audit
+and CodeQL evidence uses a 24-hour limit. Runner-image, compiler, Python and
+installed Linux package changes invalidate
+both evidence reuse and the exact Cargo cache key.
 
 ## Verification status and measurement
 

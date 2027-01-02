@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import socket
 import select
 import sys
 from pathlib import Path
@@ -121,6 +122,18 @@ class FixtureProtocolTests(unittest.TestCase):
             self.assertEqual((fixture.metadata_request_count, fixture.request_count, events), (1, 0, []))
             self.assertEqual(self.request(fixture, True)[0], 200)
             self.assertEqual(events, ["item"])
+
+    def test_loopback_fixture_can_rebind_after_a_closed_streaming_connection(self):
+        with OllamaFixture([("complete_task", {"result": "done"})],
+                           expected_streaming=True) as fixture:
+            port = fixture.server_port
+            self.assertEqual(
+                fixture.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), 1,
+            )
+            self.assertEqual(self.request(fixture, True)[0], 200)
+        with OllamaFixture([("complete_task", {"result": "done"})],
+                           port=port, expected_streaming=True) as rebound:
+            self.assertEqual(rebound.server_port, port)
 
 
 if __name__ == "__main__":

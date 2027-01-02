@@ -11,6 +11,18 @@
     "scripts/check_verify_gate.py",
     "scripts/check_ci_aggregate.py"
   ],
+  "build_inputs": [
+    "**"
+  ],
+  "build_cache_paths": [
+    "~/.cargo/registry/index",
+    "~/.cargo/registry/cache",
+    "~/.cargo/git/db",
+    "target",
+    "examples/opentui-shell/target",
+    "${{ runner.temp }}/opentui-windows-target",
+    "${{ runner.temp }}/opentui-no-video-target"
+  ],
   "workflows": {
     "verify.yml": {
       "tier": "verification",
@@ -20,6 +32,7 @@
       "jobs": {
         "plan-platforms": {
           "selection": "always",
+          "build_cache": "none",
           "inputs": [
             ".github/**",
             "scripts/plan-draft-ci.py",
@@ -35,6 +48,7 @@
         },
         "qualify-managed-connect": {
           "selection": "manual",
+          "build_cache": "shared",
           "manual_input": "qualify_managed_connect",
           "inputs": [
             "src/**",
@@ -52,6 +66,7 @@
         },
         "verify-platforms": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -142,6 +157,7 @@
         },
         "verify-platform-tests": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -217,6 +233,7 @@
         },
         "verify-app-server": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -308,6 +325,7 @@
         },
         "verify-platform-native": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "Cargo.toml",
             "Cargo.lock",
@@ -410,6 +428,7 @@
         },
         "verify-integrity": {
           "selection": "impact",
+          "build_cache": "none",
           "inputs": [
             ".github/**",
             "src/**",
@@ -443,6 +462,7 @@
         },
         "verify-model-catalog": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -476,6 +496,7 @@
         },
         "verify-scoped-network-native": {
           "selection": "impact",
+          "build_cache": "shared",
           "exclude_inputs": [
             "crates/rejentt-sandbox/src/macos/**",
             "crates/rejentt-sandbox/src/macos_exec.rs",
@@ -507,12 +528,13 @@
           ],
           "inputs_from": [],
           "runner": "ubuntu-26.04",
-          "toolchain": "rust-stable+native-cgroup",
+          "toolchain": "rust-stable+python3+native-cgroup",
           "check_name": "verify-scoped-network-native",
           "reusable": false
         },
         "verify-windows-native-mxc": {
           "selection": "impact",
+          "build_cache": "shared",
           "exclude_inputs": [
             "crates/rejentt-sandbox/src/linux.rs",
             "crates/rejentt-sandbox/src/linux/**",
@@ -566,6 +588,7 @@
         },
         "verify-tui-runtime": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -659,6 +682,7 @@
         },
         "verify-release-package": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -752,6 +776,7 @@
         },
         "verify": {
           "selection": "always",
+          "build_cache": "none",
           "inputs": [
             ".github/workflows/verify.yml",
             "scripts/plan-draft-ci.py",
@@ -786,6 +811,7 @@
       "jobs": {
         "msrv-suites": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "Cargo.toml",
             "Cargo.lock",
@@ -886,6 +912,7 @@
         },
         "msrv": {
           "selection": "always",
+          "build_cache": "none",
           "inputs": [
             ".github/workflows/msrv.yml",
             ".github/ci-workflows.json",
@@ -909,6 +936,7 @@
       "jobs": {
         "coverage": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -941,6 +969,7 @@
       "jobs": {
         "analyze": {
           "selection": "impact",
+          "build_cache": "fresh",
           "inputs": [
             "src/**",
             "crates/**",
@@ -974,6 +1003,7 @@
       "jobs": {
         "audit-suites": {
           "selection": "impact",
+          "build_cache": "none",
           "inputs": [
             "Cargo.toml",
             "Cargo.lock",
@@ -1026,6 +1056,7 @@
         },
         "audit": {
           "selection": "always",
+          "build_cache": "none",
           "inputs": [
             ".github/workflows/audit.yml",
             ".github/ci-workflows.json",
@@ -1050,6 +1081,7 @@
       "jobs": {
         "build-install-candidate": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "src/**",
             "crates/**",
@@ -1081,6 +1113,7 @@
         },
         "test-install-candidate": {
           "selection": "impact",
+          "build_cache": "shared",
           "inputs": [
             "scripts/install-local-linux.sh",
             "scripts/smoke-linux-binary-bundle.sh",
@@ -1111,6 +1144,7 @@
         },
         "rehearse-local-install": {
           "selection": "always",
+          "build_cache": "none",
           "inputs": [
             ".github/workflows/ubuntu-local-install.yml",
             "scripts/ci_job_plan.py",
@@ -1134,6 +1168,7 @@
       "jobs": {
         "native-candidate": {
           "selection": "manual",
+          "build_cache": "shared",
           "inputs": [
             "src/frontend/**",
             "examples/opentui-shell/**",
@@ -1147,7 +1182,7 @@
           "depends_on": [],
           "inputs_from": [],
           "runner": "matrix:ubuntu-latest,macos-15,windows-latest",
-          "toolchain": "rust-1.94.1+native-linker",
+          "toolchain": "rust-1.94.1+python3.12+native-linker",
           "check_name": "native-candidate ({matrix.os})",
           "matrix_lanes": [
             {
@@ -1170,6 +1205,7 @@
       "jobs": {
         "signal": {
           "selection": "existing-trigger",
+          "build_cache": "none",
           "inputs": [
             ".github/workflows/ci-completion-signal.yml",
             ".github/ci-workflows.json",
@@ -1190,6 +1226,7 @@
       "jobs": {
         "recover": {
           "selection": "existing-trigger",
+          "build_cache": "none",
           "inputs": [
             ".github/workflows/verify-runner-recovery.yml",
             ".github/ci-workflows.json",
@@ -1210,6 +1247,7 @@
       "jobs": {
         "linux-resource": {
           "selection": "manual",
+          "build_cache": "fresh",
           "inputs": [
             "src/**",
             "crates/**",

@@ -4,6 +4,8 @@ import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +38,117 @@ class EvidenceArtifactTests(unittest.TestCase):
             "success", self.workflow, self.job, self.fingerprint,
             self.matrix, self.attempt,
         )
+
+    def test_build_cache_key_binds_registered_inputs_and_exact_hosted_environment(self):
+        cache_paths = ["target", "examples/opentui-shell/target"]
+        facts = {
+            "runner": "ubuntu-22.04",
+            "toolchain": "rust-stable",
+            "matrix": {"os": "ubuntu-22.04"},
+            "runner_os": "Linux",
+            "runner_arch": "X64",
+            "image_os": "ubuntu22",
+            "image_version": "20270101.1",
+            "github_actions": "true",
+            "runner_environment": "github-hosted",
+            "rustc": "rustc 1.94.1",
+            "cargo": "cargo 1.94.1",
+            "system_packages_fingerprint": "e" * 64,
+        }
+        key = EVIDENCE.build_cache_key("c" * 64, facts, cache_paths)
+        self.assertRegex(key, r"^rejentt-cargo-v1-[a-f0-9]{64}$")
+        self.assertEqual(EVIDENCE.build_cache_key("c" * 64, facts, cache_paths), key)
+        self.assertNotEqual(EVIDENCE.build_cache_key("d" * 64, facts, cache_paths), key)
+        self.assertNotEqual(EVIDENCE.build_cache_key(
+            "c" * 64, facts, ["target"],
+        ), key)
+        changed_runner = {**facts, "image_version": "20270102.1"}
+        self.assertNotEqual(EVIDENCE.build_cache_key(
+            "c" * 64, changed_runner, cache_paths,
+        ), key)
+        changed_packages = {**facts, "system_packages_fingerprint": "f" * 64}
+        self.assertNotEqual(EVIDENCE.build_cache_key(
+            "c" * 64, changed_packages, cache_paths,
+        ), key)
+        self.assertIsNone(EVIDENCE.build_cache_key(
+            "c" * 64, {key: value for key, value in facts.items()
+                       if key != "system_packages_fingerprint"},
+            cache_paths,
+        ))
+        self.assertIsNone(EVIDENCE.build_cache_key(
+            "c" * 64, {**facts, "runner_environment": "self-hosted"},
+            cache_paths,
+        ))
+        with self.assertRaisesRegex(ValueError, "build input fingerprint"):
+            EVIDENCE.build_cache_key("not-a-fingerprint", facts, cache_paths)
+
+    def test_linux_runner_facts_require_and_hash_installed_package_versions(self):
+        environment = {
+            "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "ImageOS": "ubuntu24",
+            "ImageVersion": "20270101.1", "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+        }
+        output = "ii  bubblewrap=0.8.0\nrc  removed-package=1.0\nhi  libcap-dev=1:2.66\n"
+        completed = subprocess.CompletedProcess(
+            ["dpkg-query"], 0, stdout=output, stderr="",
+        )
+        with patch.object(EVIDENCE.shutil, "which", side_effect=lambda name:
+                          "/usr/bin/dpkg-query" if name == "dpkg-query" else None), \
+             patch.object(EVIDENCE.subprocess, "run", return_value=completed):
+            facts = EVIDENCE.runner_facts(
+                runner="ubuntu-24.04", toolchain="native", matrix={},
+                environment=environment,
+            )
+        expected = EVIDENCE.hashlib.sha256(
+            EVIDENCE._canonical(["bubblewrap=0.8.0", "libcap-dev=1:2.66"])
+        ).hexdigest()
+        self.assertEqual(facts["system_packages_fingerprint"], expected)
+        self.assertIsNotNone(EVIDENCE.environment_fingerprint(facts))
+
+        with patch.object(EVIDENCE.shutil, "which", side_effect=lambda name:
+                          "/usr/bin/dpkg-query" if name == "dpkg-query" else None), \
+             patch.object(EVIDENCE.subprocess, "run", side_effect=OSError("dpkg unavailable")):
+            incomplete = EVIDENCE.runner_facts(
+                runner="ubuntu-24.04", toolchain="native", matrix={},
+                environment=environment,
+            )
+        self.assertIsNone(EVIDENCE.environment_fingerprint(incomplete))
+
+    def test_python_toolchain_requires_actual_python_version_fact(self):
+        facts = {
+            "runner": "windows-latest", "toolchain": "python3.12", "matrix": {},
+            "runner_os": "Windows", "runner_arch": "X64", "image_os": "win24",
+            "image_version": "20270101.1", "github_actions": "true",
+            "runner_environment": "github-hosted",
+        }
+        self.assertIsNone(EVIDENCE.environment_fingerprint(facts))
+        self.assertIsNotNone(EVIDENCE.environment_fingerprint({**facts, "python": "Python 3.12.8"}))
+
+    def test_build_input_fingerprint_reuses_unrelated_docs_and_invalidates_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "CI Test"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "ci@example.invalid"], check=True)
+            source = root / "src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("pub fn value() -> u8 { 1 }\n", encoding="utf-8")
+            docs = root / "README.md"
+            docs.write_text("initial\n", encoding="utf-8")
+
+            def commit(message):
+                subprocess.run(["git", "-C", str(root), "add", "src/lib.rs", "README.md"], check=True)
+                subprocess.run(["git", "-C", str(root), "commit", "-qm", message], check=True)
+
+            registry = {"build_inputs": ["src/**"], "non_verification_inputs": []}
+            commit("initial")
+            initial = JOB_PLAN.build_inputs_fingerprint(root, registry)
+            docs.write_text("unrelated documentation update\n", encoding="utf-8")
+            commit("docs")
+            self.assertEqual(JOB_PLAN.build_inputs_fingerprint(root, registry), initial)
+            source.write_text("pub fn value() -> u8 { 2 }\n", encoding="utf-8")
+            commit("source")
+            self.assertNotEqual(JOB_PLAN.build_inputs_fingerprint(root, registry), initial)
 
     def artifacts(self):
         common = {
@@ -253,6 +366,8 @@ class EvidenceArtifactTests(unittest.TestCase):
             "github_actions": "true",
             "runner_environment": "github-hosted",
             "rustc": "rustc 1.94.1",
+            "cargo": "cargo 1.94.1",
+            "system_packages_fingerprint": "e" * 64,
         }
         manifest = EVIDENCE.evidence_manifest(
             kind="success", job=self.job, workflow=self.workflow,
@@ -314,6 +429,8 @@ class EvidenceArtifactTests(unittest.TestCase):
             "github_actions": "true",
             "runner_environment": "github-hosted",
             "rustc": "rustc 1.94.1",
+            "cargo": "cargo 1.94.1",
+            "system_packages_fingerprint": "e" * 64,
         }
         outputs = {
             "install-candidate": {

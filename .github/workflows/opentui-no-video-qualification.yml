@@ -55,6 +55,13 @@ jobs:
           python-version: '3.12'
       - name: Install the Product MSRV
         run: rustup toolchain install 1.94.1 --profile minimal
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
+        with:
+          workflow: opentui-no-video-qualification.yml
+          job: native-candidate
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Register this explicit native qualification attempt
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -63,6 +70,19 @@ jobs:
           job: native-candidate
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Restore compatible Cargo build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record OpenTUI qualification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record

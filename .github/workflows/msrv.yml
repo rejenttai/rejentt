@@ -45,15 +45,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Compute complete Cargo cache key
+        id: cargo-cache-key
+        uses: ./.github/actions/ci-build-cache-key
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-msrv-${{ steps.msrv.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          workflow: msrv.yml
+          job: msrv-suites
+          matrix-json: ${{ toJSON(matrix) }}
       - name: Validate reusable MSRV suite evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -62,6 +60,19 @@ jobs:
           job: msrv-suites
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
+      - name: Cache Cargo registry and build artifacts
+        if: steps.ci-evidence.outputs.action == 'execute' && steps.cargo-cache-key.outputs.cacheable == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+            ${{ runner.temp }}/opentui-windows-target
+            ${{ runner.temp }}/opentui-no-video-target
+          key: ${{ steps.cargo-cache-key.outputs.key }}
       - name: Record MSRV suite execution attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record

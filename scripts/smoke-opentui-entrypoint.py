@@ -18,7 +18,7 @@ import time
 from tui_loopback_fixture import OllamaFixture
 
 
-def read_until(fd, data, marker, timeout=12):
+def read_until(fd, data, marker, timeout=12, screen=None):
     end = time.monotonic() + timeout
     while marker not in data and time.monotonic() < end:
         if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
@@ -32,8 +32,15 @@ def read_until(fd, data, marker, timeout=12):
         if not chunk:
             break
         data.extend(chunk)
+        if screen is not None:
+            screen.feed(chunk)
         assert len(data) <= 2 * 1024 * 1024, "unexpected PTY output volume"
-    assert marker in data, f"missing {marker!r}: {bytes(data[-1000:])!r}"
+    observed = bytes(data)
+    found = marker in observed
+    assert found, (
+        f"missing {marker!r} (snapshot_match={found}, bytes={len(observed)}): "
+        f"{observed[-1000:]!r}"
+    )
 
 
 def wait_for_provider(fd, data, listener, timeout):

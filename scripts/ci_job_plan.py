@@ -19,7 +19,7 @@ JOB_ENTRY_KEYS = {
 }
 OPTIONAL_JOB_ENTRY_KEYS = {
     "exclude_inputs", "manual_input", "max_age_hours", "matrix_lanes",
-    "matrix_lane_inputs", "matrix_output", "planner_output", "reusable",
+    "matrix_lane_inputs", "matrix_output", "planner_output", "reusable", "build_cache",
 }
 
 
@@ -97,6 +97,110 @@ def _workflow_job_needs(path: Path, job_id: str) -> set[str]:
     if not in_job:
         raise ValueError(f"job dependency block is unreadable: {Path(path).name}::{job_id}")
     return found or set()
+
+
+def _validate_build_cache_contract(path: Path, workflow_name: str, job_id: str,
+                                   expected_paths: list[str], matrix_expected: str) -> bool:
+    """Reject build cache steps that bypass the shared input/environment key."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    start = next((index for index, line in enumerate(lines) if line == f"  {job_id}:"), None)
+    if start is None:
+        raise ValueError(f"job block is unreadable: {workflow_name}::{job_id}")
+    end = next((
+        index for index in range(start + 1, len(lines))
+        if lines[index].startswith("  ") and not lines[index].startswith("    ")
+    ), len(lines))
+    block = lines[start:end]
+    step_starts = [i for i, line in enumerate(block) if line.startswith("      - ")]
+    step_blocks = [
+        (start, step_starts[index + 1] if index + 1 < len(step_starts) else len(block))
+        for index, start in enumerate(step_starts)
+    ]
+    cache_steps = [
+        (start, end) for start, end in step_blocks
+        if any(re.search(r"^\s+uses:\s+actions/cache(?:/(?:restore|save))?@", line)
+               for line in block[start:end])
+    ]
+    if not cache_steps:
+        return False
+    key_actions = [
+        (start, end) for start, end in step_blocks
+        if any(line.strip() == "uses: ./.github/actions/ci-build-cache-key"
+               for line in block[start:end])
+    ]
+    if len(key_actions) != 1:
+        raise ValueError(
+            f"Cargo cache bypasses the shared build fingerprint: {workflow_name}::{job_id}"
+        )
+    key_action, key_action_end = key_actions[0]
+    key_action_block = block[key_action:key_action_end]
+    if not any(line.strip() == "id: cargo-cache-key" for line in key_action_block):
+        raise ValueError(
+            f"Cargo cache key step is missing its stable id: {workflow_name}::{job_id}"
+        )
+    if (not any(line.strip() == f"workflow: {workflow_name}" for line in key_action_block)
+            or not any(line.strip() == f"job: {job_id}" for line in key_action_block)
+            or not any(line.strip() == f"matrix-json: {matrix_expected}" for line in key_action_block)):
+        raise ValueError(
+            f"Cargo cache key is registered to the wrong job or matrix: {workflow_name}::{job_id}"
+        )
+    for cache_start, cache_end in cache_steps:
+        cache_block = block[cache_start:cache_end]
+        if key_action > cache_start:
+            raise ValueError(
+                f"Cargo cache key is computed after cache restore: {workflow_name}::{job_id}"
+            )
+        if ("key: ${{ steps.cargo-cache-key.outputs.key }}" not in
+                {line.strip() for line in cache_block}
+                or any(line.strip().startswith("restore-keys:") for line in cache_block)):
+            raise ValueError(
+                f"Cargo cache bypasses the shared build fingerprint: {workflow_name}::{job_id}"
+            )
+        if not any("target" in line for line in cache_block):
+            raise ValueError(
+                f"shared Cargo cache has no build target path: {workflow_name}::{job_id}"
+            )
+        path_index = next((
+            i for i, line in enumerate(cache_block) if line.strip() == "path: |"
+        ), None)
+        key_index = next((
+            i for i, line in enumerate(cache_block) if line.strip().startswith("key:")
+        ), None)
+        cache_paths = [] if path_index is None or key_index is None else [
+            line.strip() for line in cache_block[path_index + 1:key_index]
+            if line.startswith("            ") and line.strip()
+        ]
+        if cache_paths != expected_paths:
+            raise ValueError(
+                f"Cargo cache paths disagree with the shared archive contract: "
+                f"{workflow_name}::{job_id}"
+            )
+        if not any(
+            "steps.cargo-cache-key.outputs.cacheable == 'true'" in line
+            for line in cache_block
+        ):
+            raise ValueError(
+                f"Cargo cache is enabled without a complete hosted key: {workflow_name}::{job_id}"
+            )
+    return True
+
+
+def _job_has_cargo_build_command(path: Path, job_id: str) -> bool:
+    """Detect direct build/test commands so a future job cannot omit cache policy."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    start = next((index for index, line in enumerate(lines) if line == f"  {job_id}:"), None)
+    if start is None:
+        raise ValueError(f"job block is unreadable: {Path(path).name}::{job_id}")
+    end = next((
+        index for index in range(start + 1, len(lines))
+        if lines[index].startswith("  ") and not lines[index].startswith("    ")
+    ), len(lines))
+    block = "\n".join(lines[start:end])
+    return bool(re.search(
+        r"\bcargo\s+(?:build|test|check|run|install|bench|clippy|fmt|fetch|llvm-cov)\b"
+        r"|scripts/(?:build-|qualify-native-linux-resources)",
+        block,
+    ))
 
 
 def _workflow_job_runner(path: Path, job_id: str) -> str:
@@ -343,13 +447,38 @@ def load_registry(repo_root: Path) -> dict:
     manifest = json.loads(
         manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
     )
-    if set(manifest) != {"version", "shared_inputs", "non_verification_inputs", "workflows"}:
+    if set(manifest) != {
+        "version", "shared_inputs", "build_inputs", "build_cache_paths",
+        "non_verification_inputs", "workflows",
+    }:
         raise ValueError("CI registry has unknown or missing top-level contract fields")
     if manifest.get("version") != 2 or not isinstance(manifest.get("workflows"), dict):
         raise ValueError("invalid CI workflow/job registry")
     shared = manifest.get("shared_inputs")
     if not isinstance(shared, list) or not shared or any(not _safe_input_glob(item) for item in shared):
         raise ValueError("invalid shared CI input declarations")
+    build_inputs = manifest.get("build_inputs")
+    if (not isinstance(build_inputs, list) or not build_inputs
+            or any(not _safe_input_glob(item) for item in build_inputs)):
+        raise ValueError("invalid shared build input declarations")
+    build_cache_paths = manifest.get("build_cache_paths")
+    if (not isinstance(build_cache_paths, list) or not build_cache_paths
+            or any(not isinstance(item, str) or not item for item in build_cache_paths)
+            or len(build_cache_paths) != len(set(build_cache_paths))):
+        raise ValueError("invalid shared build cache path declarations")
+    for cache_path in build_cache_paths:
+        if cache_path.startswith("${{ runner.temp }}/"):
+            relative = cache_path.removeprefix("${{ runner.temp }}/")
+        elif cache_path.startswith("~/.cargo/"):
+            relative = cache_path.removeprefix("~/")
+        else:
+            relative = cache_path
+        parts = relative.split("/")
+        if (cache_path.startswith("/") or "\\" in cache_path
+                or any(char in cache_path for char in "*?[]")
+                or "${{" in relative or "}}" in relative
+                or not parts or any(part in {"", ".", ".."} for part in parts)):
+            raise ValueError("unsafe shared build cache path declaration")
     non_verification = manifest.get("non_verification_inputs", [])
     if (not isinstance(non_verification, list)
             or any(not _safe_input_glob(item) for item in non_verification)):
@@ -453,6 +582,9 @@ def load_registry(repo_root: Path) -> dict:
                 raise ValueError(f"invalid evidence freshness for {full_id}")
             if "reusable" in spec and type(spec["reusable"]) is not bool:
                 raise ValueError(f"invalid evidence reuse policy for {full_id}")
+            build_cache_policy = spec.get("build_cache")
+            if build_cache_policy not in {"none", "shared", "fresh"}:
+                raise ValueError(f"missing or invalid build cache policy for {full_id}")
             if "planner_output" in spec and (
                 workflow_name != "verify.yml"
                 or spec["selection"] != "impact"
@@ -519,6 +651,19 @@ def load_registry(repo_root: Path) -> dict:
                 raise ValueError(
                     f"workflow runner disagrees with registry for {full_id}: "
                     f"workflow={actual_runner!r}, registry={registered_runner!r}"
+                )
+            has_build_cache = _validate_build_cache_contract(
+                workflow_directory / workflow_name, workflow_name, job_id, build_cache_paths,
+                "${{ toJSON(matrix) }}" if spec.get("matrix_lanes") else "'{}'",
+            )
+            if (build_cache_policy == "shared") != has_build_cache:
+                raise ValueError(
+                    f"build cache policy disagrees with workflow for {full_id}"
+                )
+            if (build_cache_policy == "none"
+                    and _job_has_cargo_build_command(workflow_directory / workflow_name, job_id)):
+                raise ValueError(
+                    f"Cargo build job must declare shared or fresh cache policy: {full_id}"
                 )
     _validate_dependency_graph(workflows)
     for workflow_name, workflow in workflows.items():
@@ -685,6 +830,30 @@ def tracked_tree_files(repo_root: Path, revision: str = "HEAD") -> dict[str, str
         path = raw_path.decode("utf-8")
         result[path] = f"{mode}:{kind}:{object_id}"
     return result
+
+
+def build_inputs_fingerprint(repo_root: Path, registry: dict, *, revision: str = "HEAD") -> str:
+    """Hash every registered source that can affect a reusable Cargo target cache."""
+    patterns = registry.get("build_inputs")
+    if not isinstance(patterns, list) or not patterns:
+        raise ValueError("shared build inputs are unavailable")
+    excluded = registry.get("non_verification_inputs", [])
+    tree = tracked_tree_files(repo_root, revision)
+    files = {
+        path: object_id
+        for path, object_id in tree.items()
+        if (any(input_matches(pattern, path) for pattern in patterns)
+            and not any(input_matches(pattern, path) for pattern in excluded))
+    }
+    if not files:
+        raise ValueError("shared build input set matched no tracked files")
+    body = {
+        "schema": 1,
+        "patterns": sorted(patterns),
+        "files": [[path, files[path]] for path in sorted(files)],
+    }
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _matrix_suffix(matrix: dict | None) -> str:

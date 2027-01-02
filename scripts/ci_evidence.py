@@ -74,6 +74,7 @@ def runner_facts(*, runner: str, toolchain: str, matrix: dict,
     }
     rustc = shutil.which("rustc")
     cargo = shutil.which("cargo")
+    python = shutil.which("python3") or shutil.which("python")
     if rustc:
         facts["rustc"] = subprocess.run(
             [rustc, "--version", "--verbose"], capture_output=True,
@@ -84,14 +85,28 @@ def runner_facts(*, runner: str, toolchain: str, matrix: dict,
             [cargo, "--version"], capture_output=True, text=True,
             check=True, timeout=15,
         ).stdout.strip()
+    if python:
+        facts["python"] = subprocess.run(
+            [python, "--version"], capture_output=True, text=True,
+            check=True, timeout=15,
+        ).stdout.strip()
     dpkg_query = shutil.which("dpkg-query")
-    if dpkg_query:
-        package_result = subprocess.run(
-            [dpkg_query, "-W", "-f=${binary:Package}=${Version}\\n", "bubblewrap", "libcap-dev"],
-            capture_output=True, text=True, timeout=15,
-        )
-        if package_result.returncode == 0:
-            facts["system_packages"] = package_result.stdout.strip().splitlines()
+    if facts["runner_os"] == "Linux" and dpkg_query:
+        try:
+            package_result = subprocess.run(
+                [dpkg_query, "-W", "-f=${db:Status-Abbrev} ${binary:Package}=${Version}\\n"],
+                capture_output=True, text=True, check=True, timeout=30,
+            )
+            installed = sorted(
+                line[3:].strip() for line in package_result.stdout.splitlines()
+                if len(line) > 3 and line[1] == "i" and line[3:].strip()
+            )
+            if installed:
+                facts["system_packages_fingerprint"] = hashlib.sha256(
+                    _canonical(installed)
+                ).hexdigest()
+        except (OSError, subprocess.SubprocessError):
+            pass
     return facts
 
 
@@ -102,7 +117,36 @@ def environment_fingerprint(facts: dict) -> str | None:
         return None
     if facts["github_actions"] != "true" or facts["runner_environment"] != "github-hosted":
         return None
+    toolchain = facts["toolchain"].lower()
+    if ("python" in toolchain and not facts.get("python")):
+        return None
+    if (("rust" in toolchain or "cargo" in toolchain)
+            and (not facts.get("rustc") or not facts.get("cargo"))):
+        return None
+    if facts["runner_os"] == "Linux" and not re.fullmatch(
+        r"[a-f0-9]{64}", facts.get("system_packages_fingerprint", ""),
+    ):
+        return None
     return hashlib.sha256(_canonical(facts)).hexdigest()
+
+
+def build_cache_key(build_fingerprint: str, facts: dict, cache_paths: list[str]) -> str | None:
+    """Namespace Cargo build artifacts by declared build inputs and exact runner facts."""
+    if not re.fullmatch(r"[a-f0-9]{64}", build_fingerprint):
+        raise ValueError("invalid shared build input fingerprint")
+    if (not isinstance(cache_paths, list) or not cache_paths
+            or any(not isinstance(path, str) or not path for path in cache_paths)):
+        raise ValueError("invalid shared build cache path declaration")
+    environment = environment_fingerprint(facts)
+    if environment is None:
+        return None
+    digest = hashlib.sha256(_canonical({
+        "schema": 1,
+        "build_inputs": build_fingerprint,
+        "cache_paths": cache_paths,
+        "environment": environment,
+    })).hexdigest()
+    return f"rejentt-cargo-v1-{digest}"
 
 
 def evidence_manifest(*, kind: str, job: str, workflow: str, check_name: str,
@@ -571,6 +615,12 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
     verify_parser.add_argument("--input-artifacts-json", default="{}")
 
+    cache_parser = commands.add_parser("cache-key")
+    cache_parser.add_argument("--root", default=".")
+    cache_parser.add_argument("--workflow", required=True)
+    cache_parser.add_argument("--job", required=True)
+    cache_parser.add_argument("--matrix-json", default="{}")
+
     args = parser.parse_args(argv)
     try:
         root = Path(args.root)
@@ -580,6 +630,22 @@ def main(argv: list[str] | None = None) -> int:
         registry, full_id, instance, fingerprints = _registered_job(
             root, args.workflow, args.job, matrix,
         )
+        if args.command == "cache-key":
+            from ci_job_plan import build_inputs_fingerprint
+
+            spec = instance["spec"]
+            facts = runner_facts(
+                runner=spec["runner"], toolchain=spec["toolchain"], matrix=matrix,
+            )
+            key = build_cache_key(
+                build_inputs_fingerprint(root, registry), facts, registry["build_cache_paths"],
+            )
+            print(json.dumps({
+                "cacheable": key is not None,
+                "key": key,
+                "reason": None if key else "hosted runner identity is incomplete",
+            }, sort_keys=True, separators=(",", ":")))
+            return 0
         if args.command == "decide":
             payload = _load_json(args.event_path)
             decision = decide(

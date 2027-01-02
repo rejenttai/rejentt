@@ -64,8 +64,27 @@ def marker(i):
     return f"settled-{hashlib.sha256(str(i).encode()).hexdigest()[:12]}"
 
 
+def screen_contains(screen, expected):
+    return any(expected in bytes(cells) for cells in screen.rows.values())
+
+
+def read_screen_until(fd, screen, expected, timeout=12, data=None):
+    deadline = monotonic() + timeout
+    while not screen_contains(screen, expected):
+        left = deadline - monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            state = {row: bytes(cells).rstrip() for row, cells in screen.rows.items()}
+            raise RuntimeError(f"terminal screen did not show {expected!r}: {state!r}")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            raise RuntimeError("PTY closed before expected screen text")
+        if data is not None:
+            data.extend(chunk)
+        screen.feed(chunk)
+
+
 def check(binary, mode, turns, size, helpers):
-    native_terminal, read_until = helpers
+    native_terminal, read_until, status_row = helpers
     count = turns if mode in ("long", "scroll") else 1
     prefix = "native qualification line\n"
     payload = (prefix * (1 + size // len(prefix)))[:size] + "\n" if mode == "large" else ""
@@ -91,7 +110,8 @@ def check(binary, mode, turns, size, helpers):
             start = monotonic()
             with native_terminal(str(binary), [], str(workspace), env, (provider.fileno(),)) as fd:
                 data = bytearray()
-                read_until(fd, data, b"fixture-model")
+                screen = status_row(140, rows=range(1, 45))
+                read_until(fd, data, b"fixture-model", screen=screen)
                 startup_ms = (monotonic() - start) * 1000
                 first_usage = cpu_rss()
                 if first_usage:
@@ -102,14 +122,16 @@ def check(binary, mode, turns, size, helpers):
                     provider.literal_goal = goal
                     data.clear()
                     os.write(fd, goal.encode())
-                    read_until(fd, data, goal.encode())
+                    read_until(fd, data, goal.encode(), screen=screen)
                     data.clear()
                     begin = monotonic()
                     os.write(fd, b"\r")
                     try:
                         if mode == "stream":
                             def observe_before_settlement():
-                                read_until(fd, data, marker(i).encode(), timeout=3)
+                                read_screen_until(
+                                    fd, screen, marker(i).encode(), timeout=3, data=data,
+                                )
                                 if b"Worked for" in data:
                                     raise RuntimeError("premature settlement")
                                 termios.tcsetwinsize(fd, (32, 90))
@@ -118,13 +140,14 @@ def check(binary, mode, turns, size, helpers):
                         provider.step(i + 1)
                         # Ordinary native turns can also display provisional output.
                         # Require authoritative settlement before the next submission.
-                        read_until(fd, data, b"Worked for")
-                        if mode != "stream" and marker(i).encode() not in data:
-                            read_until(fd, data, marker(i).encode())
+                        read_screen_until(fd, screen, b"Worked for")
+                        if mode != "stream" and not screen_contains(screen, marker(i).encode()):
+                            read_screen_until(fd, screen, marker(i).encode())
                     except (AssertionError, RuntimeError) as cause:
                         raise RuntimeError(
                             f"{mode}: public result tail not verified on turn {i + 1}; "
-                            f"{provider.request_count} task requests accepted"
+                            f"{provider.request_count} task requests accepted; "
+                            f"{type(cause).__name__}: {cause}"
                         ) from cause
                     elapsed = (monotonic() - begin) * 1000
                     worst_latency = max(worst_latency, elapsed)
@@ -139,13 +162,14 @@ def check(binary, mode, turns, size, helpers):
                     # match uses fresh PTY output, never a cached startup frame.
                     # Settle before scrolling, then shrink to force many seams.
                     termios.tcsetwinsize(fd, (20, 92))
+                    screen = status_row(92, rows=range(1, 21))
                     draft = b"unsent-scroll-draft"
                     os.write(fd, draft)
-                    read_until(fd, bytearray(), draft)
+                    read_until(fd, bytearray(), draft, screen=screen)
                     for key, expected in ((b"\x1b[5~", marker(0)), (b"\x1b[6~", marker(count - 1))):
                         until = monotonic() + 20
                         frames = bytearray()
-                        while expected.encode() not in frames and monotonic() < until:
+                        while not screen_contains(screen, expected.encode()) and monotonic() < until:
                             os.write(fd, key)
                             # Render/flush one key at a time; no flood of key
                             # input while the terminal is applying new geometry.
@@ -156,8 +180,13 @@ def check(binary, mode, turns, size, helpers):
                                 frames.extend(chunk)
                                 if len(frames) > 2 * 1024 * 1024:
                                     raise RuntimeError("unexpected history traversal volume")
-                        if expected.encode() not in frames:
-                            raise RuntimeError("continuous scroll did not reach its expected row")
+                                screen.feed(chunk)
+                        if not screen_contains(screen, expected.encode()):
+                            raise RuntimeError(
+                                f"continuous scroll key {key.hex()} did not reach {expected}; "
+                                f"received {len(frames)} terminal bytes; "
+                                f"last frame bytes={bytes(frames[-256:]).hex()}"
+                            )
                 if provider.request_count != count:
                     raise AssertionError("provider request count differs from completed turns")
                 os.write(fd, b"\x03")
@@ -177,7 +206,7 @@ def check(binary, mode, turns, size, helpers):
 
 def follow(binary, helpers):
     """Continue past a finite capture's limits while a real reader is scrolled up."""
-    native_terminal, read_until = helpers
+    native_terminal, read_until, status_row = helpers
     with tempfile.TemporaryDirectory(prefix="rejentt-live-window-") as tmp:
         root = Path(tmp)
         workspace, home = root / "workspace", root / "home"
@@ -238,7 +267,6 @@ def follow(binary, helpers):
                 read_until(fd, live, b"LATEST-LIVE-TAIL")
                 # OpenTUI may reuse cells shared by the old/new headings.
                 # Reconcile cursor-positioned patches, not contiguous ANSI bytes.
-                status_row = runpy.run_path(str(Path(__file__).with_name("smoke-tui-pty.py")))["StatusRow"]
                 heading = status_row(140, rows=(1,))
                 for segment in (pinned, settled, live):
                     heading.feed(bytes(segment).replace("·".encode(), b"."))
@@ -274,7 +302,8 @@ def main():
     if args.case == "scroll" and args.turns < 24:
         parser.error("scroll qualification requires at least 24 turns")
     module = runpy.run_path(str(Path(__file__).with_name("smoke-opentui-entrypoint.py")))
-    helpers = module["native_terminal"], module["read_until"]
+    pty_module = runpy.run_path(str(Path(__file__).with_name("smoke-tui-pty.py")))
+    helpers = module["native_terminal"], module["read_until"], pty_module["StatusRow"]
     cases = ("long", "large", "stream", "follow", "scroll") if args.case == "all" else (args.case,)
     results, passed = [], True
     for case in cases:

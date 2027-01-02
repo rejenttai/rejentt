@@ -30,6 +30,7 @@ class WorkflowRegistryTests(unittest.TestCase):
     def test_registry_covers_every_workflow_and_job(self):
         registry = PLAN.load_registry(ROOT)
         self.assertEqual(registry["version"], 2)
+        self.assertEqual(registry["build_inputs"], ["**"])
         self.assertEqual(set(registry["workflows"]), {
             path.name for path in (ROOT / ".github/workflows").glob("*.yml")
         })
@@ -48,6 +49,114 @@ class WorkflowRegistryTests(unittest.TestCase):
             "verify-platform-native", "verify-model-catalog", "verify-integrity",
             "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
         })
+
+    def test_registered_cargo_caches_use_the_shared_build_input_and_runner_key(self):
+        registry = PLAN.load_registry(ROOT)
+        cache_key_action = (ROOT / ".github/actions/ci-build-cache-key/action.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertIn('command -v python3 || command -v python', cache_key_action)
+        self.assertIn('"$python_bin" -B scripts/ci_evidence.py cache-key', cache_key_action)
+        cache_jobs = []
+        for workflow_name, workflow in registry["workflows"].items():
+            path = ROOT / ".github/workflows" / workflow_name
+            for job_id in workflow["jobs"]:
+                lines = path.read_text(encoding="utf-8").splitlines()
+                start = lines.index(f"  {job_id}:")
+                end = next((
+                    i for i in range(start + 1, len(lines))
+                    if lines[i].startswith("  ") and not lines[i].startswith("    ")
+                ), len(lines))
+                block = "\n".join(lines[start:end])
+                if "uses: actions/cache@" in block:
+                    cache_jobs.append(f"{workflow_name}::{job_id}")
+                    self.assertIn("uses: ./.github/actions/ci-build-cache-key", block)
+                    self.assertIn("key: ${{ steps.cargo-cache-key.outputs.key }}", block)
+        self.assertGreaterEqual(len(cache_jobs), 14)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/coverage.yml"
+            workflow.write_text(workflow.read_text(encoding="utf-8").replace(
+                "key: ${{ steps.cargo-cache-key.outputs.key }}",
+                "key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}",
+                1,
+            ), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "shared build fingerprint"):
+                PLAN.load_registry(root)
+
+    def test_future_caches_cannot_add_a_stale_key_or_restore_prefix(self):
+        invalid_steps = (
+            "      - name: Restore another Cargo target cache\n"
+            "        uses: actions/cache@v6\n"
+            "        with:\n"
+            "          path: target\n"
+            "          key: ${{ runner.os }}-cargo\n",
+            "      - name: Restore another Cargo target cache\n"
+            "        uses: actions/cache@v6\n"
+            "        with:\n"
+            "          path: target\n"
+            "          key: ${{ steps.cargo-cache-key.outputs.key }}\n"
+            "          restore-keys: ${{ runner.os }}-cargo-\n",
+        )
+        for extra_step in invalid_steps:
+            with self.subTest(extra_step=extra_step), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                shutil.copytree(ROOT / ".github", root / ".github")
+                workflow = root / ".github/workflows/coverage.yml"
+                original = workflow.read_text(encoding="utf-8")
+                workflow.write_text(original.replace(
+                    "      - name: Validate reusable coverage evidence\n",
+                    extra_step + "      - name: Validate reusable coverage evidence\n",
+                    1,
+                ), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "shared build fingerprint"):
+                    PLAN.load_registry(root)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/coverage.yml"
+            workflow.write_text(workflow.read_text(encoding="utf-8").replace(
+                "matrix-json: '{}'", "matrix-json: ${{ toJSON(matrix) }}", 1,
+            ), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "wrong job or matrix"):
+                PLAN.load_registry(root)
+
+    def test_native_prerequisites_precede_evidence_and_cache_restore_follows_it(self):
+        registry = PLAN.load_registry(ROOT)
+        for workflow_name, workflow in registry["workflows"].items():
+            path = ROOT / ".github/workflows" / workflow_name
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for job_id in workflow["jobs"]:
+                start = lines.index(f"  {job_id}:")
+                end = next((
+                    i for i in range(start + 1, len(lines))
+                    if lines[i].startswith("  ") and not lines[i].startswith("    ")
+                ), len(lines))
+                block = lines[start:end]
+                evidence = next((
+                    i for i, line in enumerate(block)
+                    if line.strip() == "uses: ./.github/actions/ci-evidence-check"
+                ), None)
+                caches = [
+                    i for i, line in enumerate(block)
+                    if "uses: actions/cache@" in line
+                ]
+                apt = next((i for i, line in enumerate(block) if "apt-get update" in line), None)
+                if evidence is not None and apt is not None:
+                    self.assertLess(apt, evidence, f"{workflow_name}::{job_id}")
+                if evidence is not None and caches:
+                    self.assertLess(evidence, caches[0], f"{workflow_name}::{job_id}")
+                    cache_start = max(
+                        i for i, line in enumerate(block[:caches[0]])
+                        if line.startswith("      - ")
+                    )
+                    self.assertIn(
+                        "steps.ci-evidence.outputs.action == 'execute'",
+                        "\n".join(block[cache_start:caches[0]]),
+                    )
 
     def test_core_platform_compilation_tests_and_app_server_are_separate_gated_jobs(self):
         registry = PLAN.load_registry(ROOT)
@@ -302,6 +411,7 @@ class WorkflowRegistryTests(unittest.TestCase):
             registry = json.loads(registry_path.read_text(encoding="utf-8"))
             registry["workflows"]["coverage.yml"]["jobs"]["future-coverage"] = {
                 "selection": "impact",
+                "build_cache": "none",
                 "inputs": ["src/**"],
                 "depends_on": [],
                 "inputs_from": [],
@@ -324,6 +434,7 @@ class WorkflowRegistryTests(unittest.TestCase):
             registry["workflows"]["coverage.yml"]["gate_job"] = "coverage-gate"
             registry["workflows"]["coverage.yml"]["jobs"]["coverage-gate"] = {
                 "selection": "always",
+                "build_cache": "none",
                 "inputs": ["src/**"],
                 "depends_on": ["coverage", "future-coverage"],
                 "inputs_from": [],

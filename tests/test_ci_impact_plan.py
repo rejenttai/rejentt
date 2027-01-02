@@ -37,6 +37,7 @@ class PathPlanTests(unittest.TestCase):
                 "jobs": {
                     "new": {
                         "selection": "existing-trigger",
+                        "build_cache": "none",
                         "inputs": ["**"],
                         "depends_on": [],
                         "inputs_from": [],
