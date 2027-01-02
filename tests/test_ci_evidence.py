@@ -14,7 +14,7 @@ SPEC.loader.exec_module(EVIDENCE)
 
 class EvidenceArtifactTests(unittest.TestCase):
     def setUp(self):
-        self.workflow = ".github/workflows/coverage.yml"
+        self.workflow = "coverage.yml"
         self.job = "coverage.yml::coverage"
         self.fingerprint = "a" * 64
         self.matrix = {}
@@ -65,7 +65,7 @@ class EvidenceArtifactTests(unittest.TestCase):
 
     def run_record(self, **overrides):
         return {
-            "path": self.workflow,
+            "path": f".github/workflows/{self.workflow}",
             "event": "pull_request",
             "status": "completed",
             "conclusion": "success",
@@ -102,6 +102,9 @@ class EvidenceArtifactTests(unittest.TestCase):
                 "name": self.check_name, "status": "completed", "conclusion": "failure",
             }]),
             (self.run_record(event="push"), [{
+                "name": self.check_name, "status": "completed", "conclusion": "success",
+            }]),
+            (self.run_record(path=".github/workflows/another.yml"), [{
                 "name": self.check_name, "status": "completed", "conclusion": "success",
             }]),
             (self.run_record(), [{

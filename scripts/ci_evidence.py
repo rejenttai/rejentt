@@ -326,11 +326,13 @@ def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
         if not isinstance(jobs, list):
             return None
         head_repository = run.get("head_repository")
+        workflow_paths = (workflow, f".github/workflows/{workflow}")
+        run_path = run.get("path")
         if (run.get("status") != "completed" or run.get("event") != event
-                or not (
-                    run.get("path") == workflow
-                    or (isinstance(run.get("path"), str)
-                        and run["path"].startswith(workflow + "@"))
+                or not isinstance(run_path, str)
+                or not any(
+                    run_path == candidate or run_path.startswith(candidate + "@")
+                    for candidate in workflow_paths
                 )
                 or run.get("run_attempt") != attempt
                 or not isinstance(head_repository, dict)

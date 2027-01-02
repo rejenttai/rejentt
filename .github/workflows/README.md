@@ -164,8 +164,12 @@ unexpectedly skipped registered job results. For hosted context, the full
 automatic verification on `1b296103` consumed 197.07 runner-minutes across the
 first attempt and its targeted same-commit recovery. The six automatic
 workflows spanned 67 minutes 59 seconds from their shared start to the last
-successful Verify gate. These are the comparison baselines. A subsequent
-documentation-only PR revision will test cross-revision reuse; no reduction is
+successful Verify gate. These are the comparison baselines. The first
+documentation-only revision (`5763729d`) did not demonstrate reuse: its run
+exposed that the GitHub API's canonical workflow path was rejected by the
+evidence lookup. This increment fixes that path check and excludes registered
+non-verification paths from fingerprints. A later documentation-only revision
+will measure cross-revision reuse against this baseline; no reduction is
 claimed until that run finishes.
 
 Draft runs execute automatic verification but do not grant release or manual

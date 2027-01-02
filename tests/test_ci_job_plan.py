@@ -583,6 +583,8 @@ class IncrementalSelectionTests(unittest.TestCase):
             source = root / "src/lib.rs"
             source.write_text("first", encoding="utf-8")
             (root / "tests/test.rs").write_text("test", encoding="utf-8")
+            strategy_readme = root / ".github/workflows/README.md"
+            strategy_readme.write_text("initial strategy", encoding="utf-8")
             workflow = root / ".github/workflows/build.yml"
             workflow.write_text(
                 "name: build\njobs:\n  producer:\n    runs-on: ubuntu-latest\n"
@@ -591,6 +593,7 @@ class IncrementalSelectionTests(unittest.TestCase):
             )
             registry = {
                 "shared_inputs": [".github/workflows/**"],
+                "non_verification_inputs": [".github/workflows/README.md"],
                 "workflows": {
                     "build.yml": {
                         "tier": "verification",
@@ -614,6 +617,12 @@ class IncrementalSelectionTests(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=root, check=True)
             subprocess.run(["git", "commit", "-qm", "initial"], cwd=root, check=True)
             original = PLAN.fingerprint_jobs(root, registry)
+
+            strategy_readme.write_text("documentation-only edit", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "update strategy documentation"], cwd=root, check=True)
+            documentation_only = PLAN.fingerprint_jobs(root, registry)
+            self.assertEqual(original, documentation_only)
 
             source.unlink()
             subprocess.run(["git", "add", "-A"], cwd=root, check=True)

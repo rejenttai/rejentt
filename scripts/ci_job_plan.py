@@ -553,6 +553,7 @@ def fingerprint_jobs(repo_root: Path, registry: dict, *, revision: str = "HEAD",
     matrix_by_job = matrix_by_job or {}
     tree = tracked_tree_files(repo_root, revision)
     jobs = _job_instances(registry)
+    non_verification = registry.get("non_verification_inputs", [])
 
     fingerprints: dict[str, str] = {}
     remaining = set(jobs)
@@ -572,9 +573,10 @@ def fingerprint_jobs(repo_root: Path, registry: dict, *, revision: str = "HEAD",
             files = {
                 path: object_id
                 for path, object_id in tree.items()
-                if (any(input_matches(pattern, path) for pattern in shared)
-                    or (any(input_matches(pattern, path) for pattern in specific)
-                        and not any(input_matches(pattern, path) for pattern in excluded)))
+                if (not any(input_matches(pattern, path) for pattern in non_verification)
+                    and (any(input_matches(pattern, path) for pattern in shared)
+                        or (any(input_matches(pattern, path) for pattern in specific)
+                            and not any(input_matches(pattern, path) for pattern in excluded))))
             }
             dependency_fingerprints = {
                 dependency: fingerprints[dependency]
