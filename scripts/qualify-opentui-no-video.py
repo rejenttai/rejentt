@@ -17,7 +17,7 @@ import zipfile
 
 SOURCE = "56d37916b2f37f72271c2b557e18b9221ef5dabd"
 SOURCE_SHA256 = "6adee6f3303ed61a967eef9e1774d6227c91fcbe9fe994c85f0236d4b5e16162"
-REJENTT_PATCH_SHA256 = "ee87ca361b2df309fba78b9e0587b2166900cf9417079d87004f1c1ea05fd1b0"
+REJENTT_PATCH_SHA256 = "4cdb696b2e42f036c5a4f196819c54b049fe9594b21dbddd14a5f902d6df8dbf"
 PATCHED_RUST_SOURCES = {
     "opentui/src/host.rs": (
         "2c59394d9598a9c3e7bc510e3fe4075de2a7cff6605b98facb63aaaac9df0fe1",
@@ -34,6 +34,10 @@ PATCHED_RUST_SOURCES = {
     "opentui/src/term/windows.rs": (
         "75916054f15cbde316d8d806e1d72d5d7e7fdf70911608c48aec1531882b7e65",
         "21e3207cb4435a5492a7948410f040d46938fa8b130b2c58faa83868837b4b8c",
+    ),
+    "opentui/src/widget/editor.rs": (
+        "be4a8a7f3032a47f561ebc25bb4feb99f957ba7a74b285182cae36a4e801b52a",
+        "2a4753dfe49a3868553b2d4e1a865ee28306af88dd2fed155431980dbdf2b4a6",
     ),
 }
 VENDORED_ZIG_DEPS = "69281e20e77844d767d63052d2a7f4d729e18c656a4cca770deaef86463afeab"

@@ -1007,6 +1007,22 @@ mod tests {
     }
 
     #[test]
+    fn composer_backspace_after_trailing_grapheme_extension_keeps_the_prefix() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.focus();
+
+        app.type_text("draftYก");
+        app.type_text("้");
+        assert_eq!(shell.draft.text(), "draftYก้");
+        assert_eq!(shell.draft.cursor_offset(), 7);
+
+        app.press("backspace");
+        assert_eq!(shell.draft.text(), "draftY");
+        assert_eq!(shell.draft.cursor_offset(), 6);
+    }
+
+    #[test]
     fn native_focus_border_tracks_editor_without_resetting_draft() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);

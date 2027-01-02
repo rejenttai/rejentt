@@ -406,6 +406,16 @@ impl EditorCore {
         self.report(self.buffer.info()).map_or((0, 0, 0), |info| (info.cursor.0, info.cursor.1, info.cursor_offset))
     }
 
+    /// Whether the cursor is at the end of the document, where a composed Unicode insertion can safely be reanchored.
+    fn cursor_at_buffer_end(&self) -> bool {
+        let Some(info) = self.report(self.buffer.info()) else { return false };
+        info.cursor.0.saturating_add(1) == info.line_count
+            && self
+                .report(self.buffer.position(EditQuery::EndOfLine))
+                .flatten()
+                .is_some_and(|end| (end.row, end.col) == info.cursor)
+    }
+
     /// Replaces the text without undo history, then moves the cursor to the end.
     pub fn set_text(&self, text: &str) {
         // The replacement removes all current text.
@@ -939,12 +949,18 @@ impl Behavior for EditorCore {
 
     fn key(&self, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
         let before = self.epoch();
-        let (row, col, _) = self.cursor();
+        let (row, col, before_offset) = self.cursor();
         let action = self.keymap.borrow().get(key);
         if let Some(action) = action {
             self.tracked(|| self.run(cx, action));
         } else if let Some(character) = key.text() {
-            self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
+            let reanchor = !character.is_ascii() && self.cursor_at_buffer_end();
+            self.tracked(|| {
+                self.insert(character.encode_utf8(&mut [0u8; 4]));
+                if reanchor && self.cursor().2 <= before_offset {
+                    self.goto_buffer_end();
+                }
+            });
         } else {
             return false;
         }

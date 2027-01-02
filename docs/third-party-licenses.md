@@ -27,7 +27,9 @@ The companion uses local source-only OpenTUI 0.9.19 Rust bindings and a
 matching native archive built from the pinned upstream source with
 `-Dvideo=false`. The bundle build collects separate, target-specific native
 notices from those sources and keeps them with the binaries. See the
-[vendor provenance](../vendor/opentui-no-video-0.9.19/README.md).
+[vendor provenance](../vendor/opentui-no-video-0.9.19/README.md). The local
+OpenTUI patch also preserves end-of-document caret placement after composed
+Unicode input in the shared native composer and text fields.
 
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
 

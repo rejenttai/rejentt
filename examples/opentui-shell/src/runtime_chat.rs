@@ -3572,11 +3572,15 @@ mod tests {
         assert!(chat.borrow().shell.draft.is_focused());
 
         app.feed(b"Y");
-        app.feed("ก้".as_bytes());
+        app.feed("ก".as_bytes());
+        app.feed("้".as_bytes());
+        assert_eq!(chat.borrow().shell.draft.text(), "draftYก้");
+        assert_eq!(chat.borrow().shell.draft.cursor_offset(), 7);
         app.feed(b"\x7f");
 
         let chat = chat.borrow();
         assert_eq!(chat.shell.draft.text(), "draftY");
+        assert_eq!(chat.shell.draft.cursor_offset(), 6);
         assert!(app.render().text().contains("draftY"));
     }
 
