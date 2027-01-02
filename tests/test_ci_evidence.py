@@ -150,6 +150,126 @@ class EvidenceArtifactTests(unittest.TestCase):
             commit("source")
             self.assertNotEqual(JOB_PLAN.build_inputs_fingerprint(root, registry), initial)
 
+    def test_origin_fingerprint_is_recomputed_from_authenticated_git_objects(self):
+        registry = JOB_PLAN.load_registry(ROOT)
+        tree = JOB_PLAN.tracked_tree_files(ROOT)
+        full_id = "coverage.yml::coverage"
+        expected = JOB_PLAN.fingerprint_jobs(ROOT, registry)[full_id]
+        source = "a" * 40
+        tree_sha = "b" * 40
+        manifest = {"source_sha": source, "tested_sha": source, "event": "push"}
+
+        class Origin:
+            def __init__(self, files, *, truncated=False):
+                self.files = files
+                self.truncated = truncated
+
+            def get(self, path):
+                if path == f"git/commits/{source}":
+                    return {"sha": source, "tree": {"sha": tree_sha}}
+                if path == f"git/trees/{tree_sha}?recursive=1":
+                    entries = []
+                    for filename, object_id in self.files.items():
+                        mode, kind, sha = object_id.split(":")
+                        entries.append({"path": filename, "mode": mode, "type": kind, "sha": sha})
+                    return {"sha": tree_sha, "tree": entries, "truncated": self.truncated}
+                raise AssertionError(path)
+
+        def verify(api):
+            return EVIDENCE.verify_origin_tree(
+                api, ROOT, registry, manifest, full_id=full_id,
+                expected_fingerprint=expected, input_artifacts={},
+                expected_event="push", repository="example/product",
+            )[0]
+
+        self.assertTrue(verify(Origin(tree)))
+        self.assertFalse(verify(Origin({**tree, "src/lib.rs": "100644:blob:" + "0" * 40})))
+        self.assertFalse(verify(Origin(tree, truncated=True)))
+        self.assertFalse(verify(Origin({})))
+
+    def test_origin_pr_merge_must_bind_source_and_current_base(self):
+        source = "a" * 40
+        tested = "b" * 40
+        base = "c" * 40
+        manifest = {"source_sha": source, "tested_sha": tested, "event": "pull_request"}
+        registry = JOB_PLAN.load_registry(ROOT)
+
+        class WrongBase:
+            def get(self, path):
+                self.path = path
+                return {"sha": tested, "parents": [{"sha": "d" * 40}, {"sha": source}]}
+
+        api = WrongBase()
+        # The origin is rejected before a tree read when the authenticated
+        # merge uses a different base parent.
+        with patch.object(EVIDENCE.subprocess, "check_output",
+                          return_value=f"{tested} {base} {source}"):
+            compatible, reason = EVIDENCE.verify_origin_tree(
+                api, ROOT, registry, manifest, full_id="coverage.yml::coverage",
+                expected_fingerprint="e" * 64, input_artifacts={},
+                expected_event="pull_request", repository="example/product",
+            )
+        self.assertFalse(compatible)
+        self.assertIn("current base", reason)
+        self.assertEqual(api.path, f"git/commits/{tested}")
+
+    def test_origin_pr_rejects_constructed_merge_with_authentic_parents(self):
+        source, tested, base = "a" * 40, "b" * 40, "c" * 40
+        manifest = {"source_sha": source, "tested_sha": tested, "event": "pull_request"}
+        registry = JOB_PLAN.load_registry(ROOT)
+
+        class ForgedMerge:
+            def get(self, path):
+                self.path = path
+                return {"sha": tested, "parents": [{"sha": base}, {"sha": source}],
+                        "tree": {"sha": "d" * 40}}
+
+        api = ForgedMerge()
+        with patch.object(EVIDENCE.subprocess, "check_output",
+                          side_effect=[f"{tested} {base} {source}", "e" * 40]), \
+             patch.object(EVIDENCE.subprocess, "run"):
+            compatible, reason = EVIDENCE.verify_origin_tree(
+                api, ROOT, registry, manifest, full_id="coverage.yml::coverage",
+                expected_fingerprint="e" * 64, input_artifacts={},
+                expected_event="pull_request", repository="example/product",
+            )
+        self.assertFalse(compatible)
+        self.assertIn("reproducible PR merge", reason)
+        self.assertEqual(api.path, f"git/commits/{tested}")
+        manifest["event"] = "push"
+        compatible, reason = EVIDENCE.verify_origin_tree(
+            api, ROOT, registry, manifest, full_id="coverage.yml::coverage",
+            expected_fingerprint="e" * 64, input_artifacts={},
+            expected_event="pull_request", repository="example/product",
+        )
+        self.assertFalse(compatible)
+        self.assertIn("event differs", reason)
+
+    def test_production_receipt_lookup_filters_exact_registered_names(self):
+        api = EVIDENCE.GitHubActionsApi("example/product", "read-only-token")
+        from urllib.parse import parse_qs, urlsplit
+        captured = []
+
+        def get(resource):
+            captured.append(resource)
+            query = parse_qs(urlsplit(resource).query)
+            if resource.startswith("actions/workflows/"):
+                self.assertEqual(query["event"], ["pull_request"])
+                return {"workflow_runs": [{"run_attempt": 2}]}
+            if resource.startswith("actions/artifacts?"):
+                self.assertEqual(len(query["name"]), 1)
+                return {"artifacts": [{"id": len(captured), "name": query["name"][0]}]}
+            raise AssertionError(resource)
+
+        with patch.object(api, "get", side_effect=get):
+            receipts = api.receipts(
+                workflow=self.workflow, job=self.job, fingerprint=self.fingerprint,
+                matrix=self.matrix, event="pull_request", since=self.now,
+            )
+        self.assertEqual(len(receipts), 4)
+        self.assertEqual(len(captured), 5)
+        self.assertTrue(all("name=" in request for request in captured[1:]))
+
     def artifacts(self):
         common = {
             "created_at": self.created,

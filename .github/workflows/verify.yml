@@ -1858,24 +1858,17 @@ jobs:
               or bool(selected) != (required == "true")):
               raise SystemExit("planner platform list and expanded matrix do not match")
 
-          rules = {
-              "docs": ([], "false", "false", "false"),
-              "model-catalog-only": ([], "false", "false", "false"),
-              "linux-only": ([linux, macos, windows], "false", "true", "true"),
-              "windows-only": ([linux, macos, windows], "true", "true", "true"),
-              "macos-only": ([linux, macos, windows], "false", "true", "true"),
-              "cli": ([linux, macos, windows], "false", "true", "false"),
-              "providers": ([linux, macos, windows], "false", "true", "false"),
-              "runtime": ([linux, macos, windows], "false", "true", "false"),
-              "tui": ([linux, macos, windows], "false", "true", "true"),
-              "app-server": ([linux, macos, windows], "true", "true", "true"),
-              "full": ([linux, macos, windows], "true", "true", "true"),
-          }
-          if scope not in rules or event not in {"pull_request", "push", "workflow_dispatch"}:
+          scopes = {"docs", "model-catalog-only", "linux-only", "windows-only",
+                    "macos-only", "cli", "providers", "runtime", "tui",
+                    "app-server", "full"}
+          if scope not in scopes or event not in {"pull_request", "push", "workflow_dispatch"}:
               raise SystemExit("unknown verification scope or event")
-          platforms, *flags = rules[scope]
-          if [native, tui, release] != flags:
-              raise SystemExit("verification scope and required checks disagree")
+          # The registry gate above owns native impact selection. All ordinary
+          # reusable lanes must validate compatible evidence or execute, even
+          # when a docs-only diff affects none of them.
+          platforms = [linux, macos, windows]
+          if native not in {"true", "false"} or tui != "true" or release != "true":
+              raise SystemExit("ordinary reusable checks cannot be omitted")
           if unverified not in ([], ["macos"]):
               raise SystemExit("invalid platform evidence")
           if event != "pull_request" and scope != "full":
@@ -1955,7 +1948,7 @@ jobs:
             exit 1
           fi
           if [ "$PLATFORM_SCOPE" = docs ]; then
-            echo 'Documentation-only Verify plan: product, native and release qualification are NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Documentation-only Verify plan: ordinary checks validate evidence or execute; unaffected native host checks are NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$UNVERIFIED_PLATFORMS" = '["macos"]' ]; then
             echo 'macOS native qualification: NOT_RUN in this selected scope; full-platform manual qualification remains required before release.' >> "$GITHUB_STEP_SUMMARY"

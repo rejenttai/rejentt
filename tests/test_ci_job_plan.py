@@ -633,6 +633,16 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertEqual(result["jobs"][windows]["check_name"],
                          "verify-platforms (windows-latest, false)")
 
+    def test_native_shared_and_app_server_platform_inputs(self):
+        for path in ("crates/rejentt-pty/src/lib.rs", "src/harness/runtime.rs"):
+            result = self.plan_after_changed_inputs([path])
+            for os_name in ("ubuntu-22.04", "macos-15", "windows-latest"):
+                self.assertIn(f"verify.yml::verify-platform-native[os={os_name}]",
+                              result["affected_jobs"])
+        result = self.plan_after_changed_inputs(["src/bin/rejentt-app-server/session/supervisor/macos_pipe.rs"])
+        self.assertIn("verify.yml::verify-app-server[os=macos-15,run_catalog=false]",
+                      result["affected_jobs"])
+
     def test_platform_native_matrix_selects_only_the_affected_host(self):
         result = self.plan_after_changed_inputs(["src/tools/process/host/windows.rs"])
         windows = "verify.yml::verify-platform-native[os=windows-latest]"
@@ -905,21 +915,21 @@ if __name__ == "__main__":
     unittest.main()
 
 class VerifyAggregateGateTests(unittest.TestCase):
-    def test_catalog_only_change_requires_catalog_and_exactly_skips_unaffected_suites(self):
+    def test_catalog_only_change_requires_all_reusable_evidence(self):
         registry = PLAN.load_registry(ROOT)
         plan = {
             "registered_affected_jobs": ["verify.yml::verify-model-catalog"],
-            "run_tui": False,
-            "run_release": False,
+            "run_tui": True,
+            "run_release": True,
         }
         expected = GATE.expected_results(
             registry, plan, event="pull_request",
             manual_inputs={"qualify_managed_connect": False},
         )
         self.assertEqual(expected["verify-model-catalog"], "success")
-        self.assertEqual(expected["verify-platforms"], "skipped")
-        self.assertEqual(expected["verify-platform-tests"], "skipped")
-        self.assertEqual(expected["verify-app-server"], "skipped")
+        self.assertEqual(expected["verify-platforms"], "success")
+        self.assertEqual(expected["verify-platform-tests"], "success")
+        self.assertEqual(expected["verify-app-server"], "success")
         needs = {job: {"result": result} for job, result in expected.items()}
         self.assertEqual(GATE.validate_needs(needs, expected), [])
 

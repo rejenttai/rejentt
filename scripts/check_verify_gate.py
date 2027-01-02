@@ -58,15 +58,20 @@ def expected_results(registry: dict, plan: dict, *, event: str,
                 raise ValueError(f"manual Verify authorization is unavailable for {job_id}")
             state = "success" if manual_inputs[input_name] else "skipped"
         elif selection == "impact":
+            # Ordinary reusable checks must execute or validate existing
+            # evidence even when their inputs are unaffected by the PR diff.
             selected = (
-                f"verify.yml::{job_id}" in affected_bases
-                if event == "pull_request" else True
+                spec.get("reusable", True) is not False
+                or f"verify.yml::{job_id}" in affected_bases
+                or event != "pull_request"
             )
             planner_output = spec.get("planner_output")
             if planner_output is not None and event == "pull_request":
                 component_selected = _boolean(
                     plan.get(planner_output), field=planner_output
                 )
+                if spec.get("reusable", True) is not False and not component_selected:
+                    raise ValueError(f"reusable Verify component was omitted: {job_id}")
                 selected = selected and component_selected
             state = "success" if selected else "skipped"
         else:

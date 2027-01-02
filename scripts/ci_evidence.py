@@ -268,6 +268,85 @@ def output_artifacts_available(output_artifacts: dict, artifact_inventory: list[
     return True, "all output artifacts remain available"
 
 
+
+def verify_origin_tree(api, root: Path, registry: dict, manifest: dict,
+                       *, full_id: str, expected_fingerprint: str,
+                       input_artifacts: dict, expected_event: str,
+                       repository: str) -> tuple[bool, str]:
+    """Authenticate tested revision and independently hash its actual Git objects.
+
+    GitHub's PR run head identifies the source head, while checkout uses the
+    synthetic merge commit. Bind that merge to its source and the exact current
+    base parent. Reuse on a changed base is deliberately conservative.
+    """
+    from ci_job_plan import fingerprint_jobs
+    tested = manifest["tested_sha"]
+    source = manifest["source_sha"]
+    try:
+        if manifest["event"] != expected_event:
+            return False, "origin event differs from the authenticated workflow event"
+        commit = api.get(f"git/commits/{tested}")
+        if commit.get("sha") != tested:
+            return False, "origin tested commit is not authenticated"
+        if manifest["event"] == "pull_request":
+            current = subprocess.check_output(
+                ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
+                cwd=root, text=True, stderr=subprocess.DEVNULL,
+            ).strip().split()
+            parents = commit.get("parents")
+            if (len(current) != 3 or not isinstance(parents, list)
+                    or len(parents) != 2
+                    or [parent.get("sha") for parent in parents] != [current[1], source]):
+                return False, "origin PR tested merge does not match source and current base"
+        elif tested != source:
+            return False, "origin tested commit differs from authenticated source"
+        tree_sha = commit["tree"]["sha"]
+        if not isinstance(tree_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+            return False, "origin tree identity is malformed"
+        if expected_event == "pull_request":
+            # Parents alone do not prove a synthetic merge: an arbitrary
+            # commit-tree object could have those parents but a different tree.
+            # Independently reproduce the clean merge using authenticated Git
+            # source and base objects, without checking out or executing code.
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+                return False, "origin repository is malformed"
+            subprocess.run(
+                ["git", "-c", "http.extraheader=", "fetch", "--no-tags",
+                 "--depth=128", "--filter=blob:none",
+                 f"https://github.com/{repository}.git", current[1], source],
+                cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=90, check=True,
+            )
+            computed = subprocess.check_output(
+                ["git", "merge-tree", "--write-tree", current[1], source],
+                cwd=root, text=True, stderr=subprocess.DEVNULL, timeout=45,
+            ).strip()
+            if computed != tree_sha:
+                return False, "origin Git tree is not the reproducible PR merge"
+        response = api.get(f"git/trees/{tree_sha}?recursive=1")
+        if response.get("sha") != tree_sha or response.get("truncated") is not False:
+            return False, "origin Git tree is incomplete"
+        tree = {}
+        for entry in response["tree"]:
+            kind, mode, sha, path = (entry[key] for key in ("type", "mode", "sha", "path"))
+            if kind == "tree":
+                continue
+            if (kind not in {"blob", "commit"} or not isinstance(path, str)
+                    or not path or path in tree or not isinstance(mode, str)
+                    or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)):
+                return False, "origin Git tree entry is malformed"
+            tree[path] = f"{mode}:{kind}:{sha}"
+        if not tree:
+            return False, "origin Git tree is empty"
+        fingerprints = fingerprint_jobs(root, registry, authenticated_tree=tree)
+        origin = effective_fingerprint(fingerprints[full_id], input_artifacts)
+        if origin != expected_fingerprint:
+            return False, "authenticated origin Git inputs differ from current execution inputs"
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError,
+            OSError, subprocess.SubprocessError):
+        return False, "origin Git tree verification unavailable"
+    return True, "compatible authenticated origin tree"
+
 def _parse_utc(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -286,7 +365,7 @@ class GitHubActionsApi:
     def __init__(self, repository: str, token: str):
         self.repository = repository
         self.token = token
-        self._artifact_cache: list[dict] | None = None
+        self._artifact_cache: dict[str, list[dict]] = {}
 
     def get(self, resource: str) -> dict:
         url = f"https://api.github.com/repos/{self.repository}/{resource.lstrip('/')}"
@@ -301,20 +380,61 @@ class GitHubActionsApi:
         except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeError("GitHub Actions evidence API unavailable") from exc
 
-    def artifacts(self) -> list[dict]:
-        if self._artifact_cache is not None:
-            return self._artifact_cache
+    def artifacts(self, name: str) -> list[dict]:
+        """Fetch only receipts with an exact registered name, not all repo artifacts."""
+        if name in self._artifact_cache:
+            return self._artifact_cache[name]
         result = []
         for page in range(1, 11):
-            data = self.get("actions/artifacts?" + urlencode({"per_page": 100, "page": page}))
+            data = self.get("actions/artifacts?" + urlencode({
+                "name": name, "per_page": 100, "page": page,
+            }))
             batch = data.get("artifacts")
-            if not isinstance(batch, list):
-                raise RuntimeError("GitHub Actions artifact response is incomplete")
+            if not isinstance(batch, list) or any(
+                    not isinstance(item, dict) or item.get("name") != name for item in batch):
+                raise RuntimeError("GitHub named artifact response is incomplete")
             result.extend(batch)
             if len(batch) < 100:
-                self._artifact_cache = result
+                self._artifact_cache[name] = result
                 return result
-        raise RuntimeError("GitHub Actions evidence inventory exceeded the safe lookup limit")
+        raise RuntimeError("GitHub named artifact inventory exceeded the safe lookup limit")
+
+    def receipts(self, *, workflow: str, job: str, fingerprint: str,
+                 matrix: dict, event: str, since: datetime) -> list[dict]:
+        """Find exact receipt names for attempts within the workflow freshness window."""
+        maximum_attempt = 0
+        # The workflow run API provides actual attempt counts, including retries.
+        # An incomplete listing is not authority to ignore a newer failed attempt.
+        for page in range(1, 11):
+            data = self.get(f"actions/workflows/{workflow}/runs?" + urlencode({
+                # A run may be retried up to 30 days after creation.
+                "event": event, "created": ">=" + (since - timedelta(days=30)).isoformat(),
+                "per_page": 100, "page": page,
+            }))
+            batch = data.get("workflow_runs")
+            if not isinstance(batch, list) or any(
+                    not isinstance(run, dict) or type(run.get("run_attempt")) is not int
+                    or run["run_attempt"] < 1 for run in batch):
+                raise RuntimeError("GitHub workflow attempt inventory is incomplete")
+            maximum_attempt = max([maximum_attempt, *(run["run_attempt"] for run in batch)])
+            if len(batch) < 100:
+                break
+        else:
+            raise RuntimeError("GitHub workflow attempt inventory exceeded the safe lookup limit")
+        if maximum_attempt > 51:
+            raise RuntimeError("GitHub workflow attempt range exceeded the safe lookup limit")
+        receipts = []
+        for attempt in range(1, maximum_attempt + 1):
+            for kind in ("attempt", "success"):
+                receipts.extend(self.artifacts(
+                    artifact_name(kind, workflow, job, fingerprint, matrix, attempt)
+                ))
+        return receipts
+
+    def output_artifacts(self, outputs: dict) -> list[dict]:
+        """Resolve exact immutable output IDs without a repository-wide scan."""
+        return [self.get(f"actions/artifacts/{value['artifact_id']}")
+                for value in outputs.values()]
 
 
 def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
@@ -329,7 +449,12 @@ def lookup_evidence(api, *, repository_id: int, workflow: str, job: str,
     now = now or datetime.now(timezone.utc)
     maximum_age = timedelta(hours=max_age_hours) if max_age_hours else timedelta(days=30)
     candidates = []
-    artifacts = api.artifacts()
+    # Legacy synthetic API fixtures expose a bounded in-memory inventory.
+    # Production lookup uses exact names and trusted workflow attempt counts.
+    artifacts = api.receipts(
+        workflow=workflow, job=job, fingerprint=input_fingerprint, matrix=matrix,
+        event=event, since=now - maximum_age,
+    ) if hasattr(api, "receipts") else api.artifacts()
     artifacts_by_name: dict[str, list[dict]] = {}
     for candidate in artifacts:
         if isinstance(candidate, dict) and isinstance(candidate.get("name"), str):
@@ -731,12 +856,25 @@ def main(argv: list[str] | None = None) -> int:
             input_artifacts=input_artifacts,
             source_sha=args.origin_source_sha,
         )
+        if verified:
+            if not args.repository or not args.token:
+                verified, reason = False, "origin Git tree API is unavailable"
+            else:
+                verified, reason = verify_origin_tree(
+                    GitHubActionsApi(args.repository, args.token), root, registry,
+                    manifest, full_id=full_id, expected_fingerprint=effective,
+                    input_artifacts=input_artifacts,
+                    expected_event=os.environ.get("GITHUB_EVENT_NAME", ""),
+                    repository=args.repository,
+                )
         if verified and manifest["output_artifacts"]:
             if not args.repository or not args.token:
                 verified, reason = False, "output artifact inventory is unavailable"
             else:
                 try:
-                    current_artifacts = GitHubActionsApi(args.repository, args.token).artifacts()
+                    current_artifacts = GitHubActionsApi(
+                        args.repository, args.token
+                    ).output_artifacts(manifest["output_artifacts"])
                 except RuntimeError:
                     verified, reason = False, "output artifact inventory is unavailable"
                 else:

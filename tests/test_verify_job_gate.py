@@ -19,9 +19,8 @@ class VerifyJobGateTests(unittest.TestCase):
     def expected(self, path, *, manual=False):
         plan = PLAN.plan_jobs(self.registry, [path])
         plan["registered_affected_jobs"] = plan["affected_jobs"]
-        code = path.startswith(("src/", "crates/", "tests/", "examples/", "scripts/"))
-        plan["run_tui"] = code
-        plan["run_release"] = code
+        plan["run_tui"] = True
+        plan["run_release"] = True
         return GATE.expected_results(
             self.registry, plan, event="pull_request",
             manual_inputs={"qualify_managed_connect": manual},
@@ -48,29 +47,28 @@ class VerifyJobGateTests(unittest.TestCase):
         self.assertEqual(expected["qualify-managed-connect"], "skipped")
         self.assertEqual(GATE.validate_needs(self.needs(expected), expected), [])
 
-    def test_documentation_change_requires_no_product_job_results(self):
+    def test_documentation_change_requires_reusable_evidence_results(self):
         expected = self.expected(".github/workflows/README.md")
         self.assertEqual(expected["plan-platforms"], "success")
-        self.assertEqual(expected["verify-platforms"], "skipped")
+        self.assertEqual(expected["verify-platforms"], "success")
         self.assertEqual(expected["verify-platform-native"], "skipped")
-        self.assertEqual(expected["verify-tui-runtime"], "skipped")
-        self.assertEqual(expected["verify-release-package"], "skipped")
-        self.assertEqual(expected["verify-model-catalog"], "skipped")
-        self.assertEqual(expected["verify-integrity"], "skipped")
+        self.assertEqual(expected["verify-tui-runtime"], "success")
+        self.assertEqual(expected["verify-release-package"], "success")
+        self.assertEqual(expected["verify-model-catalog"], "success")
+        self.assertEqual(expected["verify-integrity"], "success")
         self.assertEqual(expected["verify-scoped-network-native"], "skipped")
         self.assertEqual(GATE.validate_needs(self.needs(expected), expected), [])
 
-    def test_release_input_can_skip_runtime_without_skipping_packaging(self):
+    def test_release_input_cannot_skip_runtime_evidence_validation(self):
         plan = PLAN.plan_jobs(self.registry, ["docs/third-party-licenses.md"])
         plan["registered_affected_jobs"] = plan["affected_jobs"]
         plan["run_tui"] = False
         plan["run_release"] = True
-        expected = GATE.expected_results(
-            self.registry, plan, event="pull_request",
-            manual_inputs={"qualify_managed_connect": False},
-        )
-        self.assertEqual(expected["verify-tui-runtime"], "skipped")
-        self.assertEqual(expected["verify-release-package"], "success")
+        with self.assertRaisesRegex(ValueError, "reusable Verify component"):
+            GATE.expected_results(
+                self.registry, plan, event="pull_request",
+                manual_inputs={"qualify_managed_connect": False},
+            )
 
     def test_missing_failed_cancelled_or_unexpected_results_fail_closed(self):
         expected = self.expected("src/tools/process/host/windows.rs")

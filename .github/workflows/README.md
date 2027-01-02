@@ -58,16 +58,26 @@ fingerprints of declared prerequisite outputs. Reuse also requires the same
 repository, workflow, event type, exact check identity, successful job result,
 authenticated workflow-run source SHA, exact tested checkout SHA, attempt
 provenance and a compatible GitHub-hosted runner image and installed compiler.
+The evidence service independently retrieves the origin Git commit/tree, checks
+the authenticated source and event, reproduces the origin PR merge tree at the
+current base, and hashes its declared inputs. Changed bases, missing Git objects,
+unreproducible merge trees or incomplete API trees cause fresh execution. This
+assumes trusted same-repository workflow authors; fork receipts remain excluded.
 Evidence is stored as immutable versioned attempt and success receipts. A
 newer failed attempt invalidates an older success. Missing,
 expired, mismatching, malformed, incompatible or unavailable evidence schedules
-execution. Build-output consumers verify that referenced artifacts still exist
+execution. Receipt discovery queries exact registered names within the relevant
+workflow attempt window, not a repository-wide artifact scan; incomplete
+inventories fail closed to execution. Build-output consumers verify that referenced artifacts still exist
 in the trusted producer run before reuse. An unavailable artifact therefore
 causes a producer rebuild and dependent verification, not a skipped pass.
 
 The runtime report distinguishes executed work from validated reused evidence.
-Jobs outside the selected change scope are unaffected; failed commands remain
-failed, and unavailable evidence causes execution. Windows MXC and
+Ordinary reusable Verify lanes are admitted for evidence validation even if the
+PR diff does not affect them. Missing evidence executes the relevant job rather
+than permitting the aggregate to accept an unqualified skip. Dynamic native
+host lanes outside registered input scope remain explicitly unaffected, and
+failed commands remain failed. Windows MXC and
 delegated-cgroup scoped-network checks run only when their registered source
 inputs are affected, and they acquire fresh host state on every selected run
 because WFP, systemd delegation and cgroup capabilities are dynamic. Their
@@ -77,7 +87,7 @@ recorded prior results cannot replace current host admission assertions.
 
 | Workflow | Incremental behavior | Authorization and stable checks |
 | --- | --- | --- |
-| Verify | Registry-driven core, model/Python, repository-integrity, TUI runtime, release/package and platform-native jobs; planner emits only native host lanes affected by registered inputs; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, platform evidence checks for non-doc code changes, and manual release qualification remain. |
+| Verify | Registry-driven core, model/Python, repository-integrity, TUI runtime, release/package and platform-native jobs; planner emits only native host lanes affected by registered inputs; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, ordinary platform evidence checks for every PR, and manual release qualification remain. |
 | MSRV, Coverage, CodeQL, Audit | Each job validates the shared graph and reuses only compatible job evidence. MSRV and Audit gates inspect every registered dependency result. Audit and CodeQL evidence expires after 24 hours. | Existing `msrv`, `coverage`, CodeQL and `audit` identities remain; scheduled security runs remain enabled. |
 | Ubuntu installation | Build and test are separate jobs. The test fingerprint includes the exact immutable candidate artifact from the build job. | The `rehearse-local-install` aggregate checks every registered dependency result. |
 | OpenTUI and native resource qualification | Registered with exact matrix/input contracts. OpenTUI records each explicitly admitted lane. Native resource suites keep their reviewed workflow inputs and candidate checks. | Manual and narrowly scoped qualification triggers remain explicit; they are not made automatic by the inventory. |

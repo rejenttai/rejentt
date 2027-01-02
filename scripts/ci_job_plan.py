@@ -917,10 +917,11 @@ def _job_instances(registry: dict) -> dict[str, dict]:
 
 
 def fingerprint_jobs(repo_root: Path, registry: dict, *, revision: str = "HEAD",
-                     matrix_by_job: dict[str, dict] | None = None) -> dict[str, str]:
-    """Build a complete declared-input fingerprint for every registered job."""
+                     matrix_by_job: dict[str, dict] | None = None,
+                     authenticated_tree: dict[str, str] | None = None) -> dict[str, str]:
+    """Build declared-input fingerprints from local Git or an authenticated origin tree."""
     matrix_by_job = matrix_by_job or {}
-    tree = tracked_tree_files(repo_root, revision)
+    tree = tracked_tree_files(repo_root, revision) if authenticated_tree is None else authenticated_tree
     jobs = _job_instances(registry)
     non_verification = registry.get("non_verification_inputs", [])
 

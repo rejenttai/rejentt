@@ -509,6 +509,25 @@ def build_plan(
     else:
         plan = full_plan("main push or manual verification")
 
+    # A reusable verification lane is not qualified merely because no declared
+    # input changed relative to main. It must authenticate a compatible receipt
+    # or execute. Schedule all ordinary reusable Verify lanes so the runner-side
+    # evidence service can make that decision; native host/manual gates retain
+    # their separate scope and admission policy.
+    if registry is not None:
+        verify_jobs = registry["workflows"]["verify.yml"]["jobs"]
+        plan["platforms"] = [lane["os"] for lane in verify_jobs["verify-platforms"]["matrix_lanes"]]
+        plan["run_tui"] = True
+        plan["run_release"] = True
+        for output_key, job_id in (
+            ("platform_tests", "verify-platform-tests"),
+            ("app_server", "verify-app-server"),
+            ("model_catalog", "verify-model-catalog"),
+            ("integrity", "verify-integrity"),
+        ):
+            spec = verify_jobs[job_id]
+            plan[output_key] = spec.get("matrix_lanes", True)
+
     if "native_platforms" not in plan:
         try:
             registry = load_registry(repo_root or Path.cwd())

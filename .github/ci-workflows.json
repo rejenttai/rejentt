@@ -300,8 +300,7 @@
                 "src/tools/workspace_safety/platform/linux/**",
                 "src/tools/process/host/windows*",
                 "src/tools/workspace_safety/platform/windows*",
-                "tests/full_access_windows_cli.rs",
-                "src/bin/rejentt-app-server/session/supervisor/macos_pipe.rs"
+                "tests/full_access_windows_cli.rs"
               ]
             },
             "os=windows-latest,run_catalog=false": {
@@ -338,7 +337,10 @@
             "crates/rejentt-sandbox/src/**",
             "crates/rejentt-sandbox/vendor/windows/**",
             "src/tools/process/**",
-            "src/tools/workspace_safety/**"
+            "src/tools/workspace_safety/**",
+            "src/**",
+            "crates/**",
+            "tests/full_access_cli.rs"
           ],
           "depends_on": [
             "plan-platforms"
@@ -421,7 +423,8 @@
                 "src/tools/workspace_safety/platform/macos*",
                 "tests/native_explicit_proxy_fixture.rs",
                 "scripts/verify-native-test.sh",
-                "scripts/verify-external-sandbox-outer-boundary.sh"
+                "scripts/verify-external-sandbox-outer-boundary.sh",
+                "tests/full_access_cli.rs"
               ]
             }
           }

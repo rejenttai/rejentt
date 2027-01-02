@@ -67,8 +67,10 @@ platform jobs and the evidence adapter verifies exact-input reuse. Unchanged
 work reuses evidence only when its successful job, artifact provenance, runner
 image and toolchain still match. Unknown or incomplete input classification
 widens verification. Non-draft source changes select Linux, macOS and Windows;
-explicit documentation-only changes skip product runners. Audit, release
-packaging and installation still run for third-party license changes. The
+documentation-only changes also admit reusable product jobs to validate prior
+evidence or execute if no compatible receipt exists. Dynamic native host
+qualification remains impact-selected. Audit, release packaging and
+installation retain verification for third-party license changes. The
 complete mapping, evidence rules and current validation limits are in the
 [CI verification strategy](.github/workflows/README.md). Draft PRs use the
 same impact-selected automatic checks as ready PRs. Release and native resource

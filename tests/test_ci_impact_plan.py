@@ -505,7 +505,7 @@ class PathPlanTests(unittest.TestCase):
         self.assertTrue(missing["fallback"])
         self.assertEqual(missing["scope"], "full")
 
-    def test_registered_non_verification_documentation_does_not_select_product_jobs(self):
+    def test_registered_non_verification_documentation_schedules_evidence_validation(self):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary)
             self.git(repository, "init", "-q")
@@ -528,9 +528,9 @@ class PathPlanTests(unittest.TestCase):
             )
 
         self.assertEqual(plan["scope"], "docs")
-        self.assertEqual(plan["platforms"], [])
-        self.assertFalse(plan["run_tui"])
-        self.assertFalse(plan["run_release"])
+        self.assertEqual(plan["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"])
+        self.assertTrue(plan["run_tui"])
+        self.assertTrue(plan["run_release"])
         self.assertEqual(plan["registered_affected_jobs"], [])
         self.assertFalse(plan["fallback"])
 
