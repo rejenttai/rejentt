@@ -564,32 +564,7 @@
           "check_name": "verify-windows-native-mxc",
           "reusable": false
         },
-        "verify": {
-          "selection": "always",
-          "inputs": [
-            ".github/workflows/verify.yml",
-            "scripts/plan-draft-ci.py",
-            "scripts/ci_job_plan.py"
-          ],
-          "depends_on": [
-            "plan-platforms",
-            "verify-platforms",
-            "verify-tui-release",
-            "verify-platform-native",
-            "verify-model-catalog",
-            "verify-integrity",
-            "verify-windows-native-mxc",
-            "verify-scoped-network-native",
-            "qualify-managed-connect",
-            "verify-platform-tests",
-            "verify-app-server"
-          ],
-          "inputs_from": [],
-          "runner": "ubuntu-latest",
-          "toolchain": "python3+bash",
-          "check_name": "verify"
-        },
-        "verify-tui-release": {
+        "verify-tui-runtime": {
           "selection": "impact",
           "inputs": [
             "src/**",
@@ -620,7 +595,7 @@
           "inputs_from": [],
           "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
           "toolchain": "rust-stable+python3.12",
-          "check_name": "verify-tui-release ({matrix.os}, {matrix.run_catalog})",
+          "check_name": "verify-tui-runtime ({matrix.os})",
           "matrix_output": "matrix",
           "matrix_lanes": [
             {
@@ -679,7 +654,127 @@
                 "tests/full_access_windows_cli.rs"
               ]
             }
-          }
+          },
+          "planner_output": "run_tui"
+        },
+        "verify-release-package": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "docs/third-party-licenses.md"
+          ],
+          "depends_on": [
+            "plan-platforms",
+            "verify-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
+          "toolchain": "rust-stable+python3.12",
+          "check_name": "verify-release-package ({matrix.os})",
+          "matrix_output": "matrix",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04",
+              "run_catalog": true
+            },
+            {
+              "os": "macos-15",
+              "run_catalog": false
+            },
+            {
+              "os": "windows-latest",
+              "run_catalog": false
+            }
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04,run_catalog=true": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*"
+              ]
+            },
+            "os=macos-15,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            }
+          },
+          "planner_output": "run_release"
+        },
+        "verify": {
+          "selection": "always",
+          "inputs": [
+            ".github/workflows/verify.yml",
+            "scripts/plan-draft-ci.py",
+            "scripts/ci_job_plan.py"
+          ],
+          "depends_on": [
+            "plan-platforms",
+            "verify-platforms",
+            "verify-tui-runtime",
+            "verify-release-package",
+            "verify-platform-native",
+            "verify-model-catalog",
+            "verify-integrity",
+            "verify-windows-native-mxc",
+            "verify-scoped-network-native",
+            "qualify-managed-connect",
+            "verify-platform-tests",
+            "verify-app-server"
+          ],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3+bash",
+          "check_name": "verify"
         }
       }
     },

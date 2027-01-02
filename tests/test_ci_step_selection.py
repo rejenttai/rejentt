@@ -1,4 +1,4 @@
-"""Verify expected release and TUI steps cannot silently disappear."""
+"""Verify split runtime and release lanes cannot silently skip selected steps."""
 
 import importlib.util
 from pathlib import Path
@@ -13,60 +13,76 @@ SPEC.loader.exec_module(CHECK)
 
 
 class SelectedStepTests(unittest.TestCase):
-    def test_windows_shared_build_does_not_substitute_for_either_smoke(self):
-        for tui, release in ((False, False), (True, False), (False, True), (True, True)):
-            outcomes = {
-                "tui_interactive_host": "success" if tui else "skipped",
-                "windows_bundle_build": "success" if tui or release else "skipped",
-                "windows_tui_preview": "success" if tui else "skipped",
-                "windows_release_bundle": "success" if release else "skipped",
-            }
-            with self.subTest(tui=tui, release=release):
-                self.assertEqual(CHECK.validate(
-                    "Windows", run_tui=tui, run_release=release,
-                    release_qualification=False, outcomes=outcomes), [])
-                for key, value in outcomes.items():
-                    if value == "success":
-                        broken = {**outcomes, key: "skipped"}
-                        self.assertIn(key, CHECK.validate(
-                            "Windows", run_tui=tui, run_release=release,
-                            release_qualification=False, outcomes=broken))
-
-    def test_windows_paired_build_keeps_distinct_profile_smoke_checks(self):
+    def test_windows_runtime_and_release_have_independent_builds_and_smokes(self):
         workflow = (ROOT / ".github/workflows/verify.yml").read_text()
-        selected = workflow.split("id: windows_bundle_build", 1)[1].split("id: windows_tui_preview", 1)[0]
-        self.assertIn("-OutputDirectory $debug -ReleaseOutputDirectory $release", selected)
-        self.assertIn("-OutputDirectory $release -Profile release", selected)
-        preview = workflow.split("id: windows_tui_preview", 1)[1].split("id: windows_release_bundle", 1)[0]
-        release = workflow.split("id: windows_release_bundle", 1)[1].split("id: macos_release_package_smoke", 1)[0]
-        self.assertIn("opentui-windows-debug-bundle", preview)
-        self.assertIn("--windows-keyboard-probe", preview)
-        self.assertIn("opentui-windows-release-bundle", release)
-        self.assertIn("--check-workspace-unavailable", release)
-        self.assertIn("steps.windows_bundle_build.outcome", workflow)
-        builder = (ROOT / "scripts/build-opentui-windows-bundle.ps1").read_text()
-        self.assertEqual(builder.count("--stage-native $stage"), 1)
-        profile_loop = builder.split("foreach ($bundle in $bundles)", 1)[1]
-        self.assertIn("$bundleProfile -eq 'release'", profile_loop)
-        self.assertIn("--inspect-binary", profile_loop)
-        self.assertGreaterEqual(profile_loop.count("Assert-FreshNativeInputs"), 2)
+        runtime = workflow.split("  verify-tui-runtime:\n", 1)[1].split(
+            "  verify-release-package:\n", 1
+        )[0]
+        release = workflow.split("  verify-release-package:\n", 1)[1].split(
+            "  verify-scoped-network-native:\n", 1
+        )[0]
+        self.assertIn("id: windows_debug_bundle_build", runtime)
+        self.assertIn("windows_tui_preview", runtime)
+        self.assertNotIn("windows_release_bundle_build", runtime)
+        self.assertIn("id: windows_release_bundle_build", release)
+        self.assertIn("windows_release_bundle", release)
+        self.assertNotIn("windows_tui_preview", release)
 
-    def test_selected_release_step_must_succeed(self):
-        failures = CHECK.validate(
-            "Linux",
-            run_tui=False,
-            run_release=True,
-            release_qualification=False,
-            outcomes={
-                "linux_release_bundle": "success",
-                "linux_release_native_prepare": "success",
-                "linux_release_native_fs": "success",
-                "linux_release_native_network": "success",
-                "linux_release_package_smoke": "skipped",
-            },
-        )
+    def test_each_component_requires_its_platform_specific_checks(self):
+        tui = {
+            "tui_dependency_boundary": "success",
+            "tui_interactive_host": "success",
+            "windows_debug_bundle_build": "success",
+            "windows_tui_preview": "success",
+        }
+        release = {
+            "tui_dependency_boundary": "success",
+            "windows_release_bundle_build": "success",
+            "windows_release_bundle": "success",
+        }
+        self.assertEqual(CHECK.validate(
+            "Windows", component="tui", run_tui=True, run_release=False,
+            release_qualification=False, outcomes=tui,
+        ), [])
+        self.assertEqual(CHECK.validate(
+            "Windows", component="release", run_tui=False, run_release=True,
+            release_qualification=False, outcomes=release,
+        ), [])
+        for component, outcomes in (("tui", tui), ("release", release)):
+            with self.subTest(component=component):
+                for name in outcomes:
+                    broken = {**outcomes, name: "skipped"}
+                    self.assertIn(name, CHECK.validate(
+                        "Windows", component=component,
+                        run_tui=True, run_release=True,
+                        release_qualification=False, outcomes=broken,
+                    ))
 
-        self.assertIn("linux_release_package_smoke", failures)
+    def test_release_qualification_checks_only_run_in_the_release_lane(self):
+        outcomes = {
+            "tui_dependency_boundary": "success",
+            "unix_release_bundle": "success",
+            "linux_release_native_prepare": "success",
+            "linux_release_native_fs": "success",
+            "linux_release_native_network": "success",
+            "linux_release_package_smoke": "success",
+            "linux_system_bwrap": "success",
+        }
+        self.assertEqual(CHECK.validate(
+            "Linux", component="release", run_tui=False, run_release=True,
+            release_qualification=True, outcomes=outcomes,
+        ), [])
+        outcomes["linux_system_bwrap"] = "skipped"
+        self.assertEqual(CHECK.validate(
+            "Linux", component="release", run_tui=False, run_release=True,
+            release_qualification=True, outcomes=outcomes,
+        ), ["linux_system_bwrap"])
+
+    def test_unselected_component_cannot_be_invoked_as_a_job(self):
+        self.assertEqual(CHECK.validate(
+            "Linux", component="tui", run_tui=False, run_release=True,
+            release_qualification=False, outcomes={},
+        ), ["component is not selected by the planner"])
 
 
 if __name__ == "__main__":

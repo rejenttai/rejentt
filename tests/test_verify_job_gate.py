@@ -19,6 +19,9 @@ class VerifyJobGateTests(unittest.TestCase):
     def expected(self, path, *, manual=False):
         plan = PLAN.plan_jobs(self.registry, [path])
         plan["registered_affected_jobs"] = plan["affected_jobs"]
+        code = path.startswith(("src/", "crates/", "tests/", "examples/", "scripts/"))
+        plan["run_tui"] = code
+        plan["run_release"] = code
         return GATE.expected_results(
             self.registry, plan, event="pull_request",
             manual_inputs={"qualify_managed_connect": manual},
@@ -36,7 +39,8 @@ class VerifyJobGateTests(unittest.TestCase):
         self.assertEqual(expected["plan-platforms"], "success")
         self.assertEqual(expected["verify-platforms"], "success")
         self.assertEqual(expected["verify-platform-native"], "success")
-        self.assertEqual(expected["verify-tui-release"], "success")
+        self.assertEqual(expected["verify-tui-runtime"], "success")
+        self.assertEqual(expected["verify-release-package"], "success")
         self.assertEqual(expected["verify-model-catalog"], "success")
         self.assertEqual(expected["verify-integrity"], "success")
         self.assertEqual(expected["verify-windows-native-mxc"], "success")
@@ -49,21 +53,35 @@ class VerifyJobGateTests(unittest.TestCase):
         self.assertEqual(expected["plan-platforms"], "success")
         self.assertEqual(expected["verify-platforms"], "skipped")
         self.assertEqual(expected["verify-platform-native"], "skipped")
-        self.assertEqual(expected["verify-tui-release"], "skipped")
+        self.assertEqual(expected["verify-tui-runtime"], "skipped")
+        self.assertEqual(expected["verify-release-package"], "skipped")
         self.assertEqual(expected["verify-model-catalog"], "skipped")
         self.assertEqual(expected["verify-integrity"], "skipped")
         self.assertEqual(expected["verify-scoped-network-native"], "skipped")
         self.assertEqual(GATE.validate_needs(self.needs(expected), expected), [])
+
+    def test_release_input_can_skip_runtime_without_skipping_packaging(self):
+        plan = PLAN.plan_jobs(self.registry, ["docs/third-party-licenses.md"])
+        plan["registered_affected_jobs"] = plan["affected_jobs"]
+        plan["run_tui"] = False
+        plan["run_release"] = True
+        expected = GATE.expected_results(
+            self.registry, plan, event="pull_request",
+            manual_inputs={"qualify_managed_connect": False},
+        )
+        self.assertEqual(expected["verify-tui-runtime"], "skipped")
+        self.assertEqual(expected["verify-release-package"], "success")
 
     def test_missing_failed_cancelled_or_unexpected_results_fail_closed(self):
         expected = self.expected("src/tools/process/host/windows.rs")
         complete = self.needs(expected)
         for result in ("failure", "cancelled", "pending", None):
             with self.subTest(result=result):
-                actual = {**complete, "verify-tui-release": {"result": result}}
-                self.assertTrue(GATE.validate_needs(actual, expected))
+                for job in ("verify-tui-runtime", "verify-release-package"):
+                    actual = {**complete, job: {"result": result}}
+                    self.assertTrue(GATE.validate_needs(actual, expected))
         missing = dict(complete)
-        del missing["verify-tui-release"]
+        del missing["verify-tui-runtime"]
         self.assertTrue(GATE.validate_needs(missing, expected))
         extra = {**complete, "unregistered-job": {"result": "success"}}
         self.assertTrue(GATE.validate_needs(extra, expected))
@@ -80,6 +98,8 @@ class VerifyJobGateTests(unittest.TestCase):
             manual_inputs={"qualify_managed_connect": True},
         )
         self.assertEqual(expected["qualify-managed-connect"], "success")
+        self.assertEqual(expected["verify-tui-runtime"], "success")
+        self.assertEqual(expected["verify-release-package"], "success")
 
 
 if __name__ == "__main__":

@@ -419,11 +419,6 @@ jobs:
           job: verify-platforms
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Install Linux native build prerequisites
-        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Check Rust formatting
         if: steps.ci-evidence.outputs.action != 'reused'
         run: cargo fmt --all -- --check
@@ -953,12 +948,12 @@ jobs:
         run: |
           echo "Platform-native verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
 
-  verify-tui-release:
+  verify-tui-runtime:
     needs: [plan-platforms, verify-platforms]
     if: >-
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
       needs.plan-platforms.outputs.platforms_required == 'true' &&
-      (needs.plan-platforms.outputs.run_tui == 'true' || needs.plan-platforms.outputs.run_release == 'true')
+      needs.plan-platforms.outputs.run_tui == 'true'
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 240 || 180 }}
     strategy:
       fail-fast: false
@@ -987,21 +982,21 @@ jobs:
             target
             examples/opentui-shell/target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
-      - name: Validate reusable TUI and release evidence
+      - name: Validate reusable TUI runtime evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
         with:
           workflow: verify.yml
-          job: verify-tui-release
+          job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
           token: ${{ github.token }}
-      - name: Record TUI and release verification attempt
+      - name: Record TUI runtime verification attempt
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
         with:
           kind: attempt
           workflow: verify.yml
-          job: verify-tui-release
+          job: verify-tui-runtime
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
       - name: Install Linux native build prerequisites
@@ -1014,6 +1009,7 @@ jobs:
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
         run: cargo build --locked --bin rejentt
       - name: Verify that TUI dependencies remain opt-in
+        id: tui_dependency_boundary
         if: steps.ci-evidence.outputs.action != 'reused'
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Test the renderer-independent interactive host
@@ -1038,6 +1034,120 @@ jobs:
           export REJENTT_CLIPPY_OPENTUI=1
           bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-debug-bundle" debug
           python3 -B scripts/qualify-realtime-workstream.py "$RUNNER_TEMP/opentui-debug-bundle/rejentt"
+      - name: Build the selected Windows OpenTUI debug bundle
+        id: windows_debug_bundle_build
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Windows'
+        timeout-minutes: 60
+        run: |
+          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $debug = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed OpenTUI Windows x64 MSRV chat and console restoration
+        id: windows_tui_preview
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
+        timeout-minutes: 50
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify selected tui checks executed
+        if: steps.ci-evidence.outputs.action != 'reused' && always()
+        env:
+          CI_COMPONENT: tui
+          RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
+          RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
+          RELEASE_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 'true' || 'false' }}
+          STEP_OUTCOMES: >-
+            {
+              "tui_dependency_boundary": "${{ steps.tui_dependency_boundary.outcome }}",
+              "tui_headless_cli_build": "${{ steps.tui_headless_cli_build.outcome }}",
+              "tui_interactive_host": "${{ steps.tui_interactive_host.outcome }}",
+              "linux_tui_runtime": "${{ steps.linux_tui_runtime.outcome }}",
+              "windows_debug_bundle_build": "${{ steps.windows_debug_bundle_build.outcome }}",
+              "windows_tui_preview": "${{ steps.windows_tui_preview.outcome }}"
+            }
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/check-ci-step-selection.py
+      - name: Record successful TUI runtime verification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-tui-runtime
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report TUI runtime verification state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "TUI runtime verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+  verify-release-package:
+    needs: [plan-platforms, verify-platforms]
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.platforms_required == 'true' &&
+      needs.plan-platforms.outputs.run_release == 'true'
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 240 || 180 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+      - name: Validate reusable release package evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-release-package
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Record release package verification attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-release-package
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Install Linux native build prerequisites
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Verify that TUI dependencies remain opt-in
+        id: tui_dependency_boundary
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
         id: unix_release_bundle
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_release == 'true')
@@ -1159,38 +1269,16 @@ jobs:
           bundle="$RUNNER_TEMP/opentui-release-bundle"
           cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/"
           python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
-      - name: Build selected Windows OpenTUI bundles from one qualified native source build
-        id: windows_bundle_build
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows' && (needs.plan-platforms.outputs.run_tui == 'true' || needs.plan-platforms.outputs.run_release == 'true'))
+      - name: Build the selected Windows OpenTUI release bundle
+        id: windows_release_bundle_build
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Windows'
         timeout-minutes: 60
-        env:
-          RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
-          RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
         run: |
           rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $debug = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
           $release = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          if ($env:RUN_TUI -eq 'true' -and $env:RUN_RELEASE -eq 'true') {
-            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug -ReleaseOutputDirectory $release
-          } elseif ($env:RUN_TUI -eq 'true') {
-            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug
-          } elseif ($env:RUN_RELEASE -eq 'true') {
-            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $release -Profile release
-          } else {
-            throw 'No Windows bundle selected.'
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify installed OpenTUI Windows x64 MSRV chat and console restoration
-        id: windows_tui_preview
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
-        timeout-minutes: 50
-        run: |
-          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
-          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $release -Profile release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test release-profile native Windows sandbox and OpenTUI bundle
         id: windows_release_bundle
@@ -1218,45 +1306,44 @@ jobs:
           python3 -B scripts/smoke-installed-native-sandbox.py
           "${{ runner.temp }}/opentui-release-bundle/rejentt"
           --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
-      - name: Verify selected TUI and release checks executed
+      - name: Verify selected release checks executed
         if: steps.ci-evidence.outputs.action != 'reused' && always()
         env:
+          CI_COMPONENT: release
           RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
           RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
           RELEASE_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 'true' || 'false' }}
-          UNVERIFIED_PLATFORMS: ${{ needs.plan-platforms.outputs.unverified_platforms }}
           STEP_OUTCOMES: >-
-            {"tui_headless_cli_build":"${{ steps.tui_headless_cli_build.outcome }}",
-             "tui_interactive_host":"${{ steps.tui_interactive_host.outcome }}",
-             "linux_tui_runtime":"${{ steps.linux_tui_runtime.outcome }}",
-             "unix_release_bundle":"${{ steps.unix_release_bundle.outcome }}",
-             "linux_release_native_prepare":"${{ steps.linux_release_native_prepare.outcome }}",
-             "linux_release_native_fs":"${{ steps.linux_release_native_fs.outcome }}",
-             "linux_release_native_network":"${{ steps.linux_release_native_network.outcome }}",
-             "linux_release_package_smoke":"${{ steps.linux_release_package_smoke.outcome }}",
-             "linux_system_bwrap":"${{ steps.linux_system_bwrap.outcome }}",
-             "windows_bundle_build":"${{ steps.windows_bundle_build.outcome }}",
-             "windows_tui_preview":"${{ steps.windows_tui_preview.outcome }}",
-             "windows_release_bundle":"${{ steps.windows_release_bundle.outcome }}",
-             "macos_release_package_smoke":"${{ steps.macos_release_package_smoke.outcome }}",
-             "macos_installed_sandbox":"${{ steps.macos_installed_sandbox.outcome }}"}
+            {
+              "tui_dependency_boundary": "${{ steps.tui_dependency_boundary.outcome }}",
+              "unix_release_bundle": "${{ steps.unix_release_bundle.outcome }}",
+              "linux_release_native_prepare": "${{ steps.linux_release_native_prepare.outcome }}",
+              "linux_release_native_fs": "${{ steps.linux_release_native_fs.outcome }}",
+              "linux_release_native_network": "${{ steps.linux_release_native_network.outcome }}",
+              "linux_release_package_smoke": "${{ steps.linux_release_package_smoke.outcome }}",
+              "linux_system_bwrap": "${{ steps.linux_system_bwrap.outcome }}",
+              "windows_release_bundle_build": "${{ steps.windows_release_bundle_build.outcome }}",
+              "windows_release_bundle": "${{ steps.windows_release_bundle.outcome }}",
+              "macos_release_package_smoke": "${{ steps.macos_release_package_smoke.outcome }}",
+              "macos_installed_sandbox": "${{ steps.macos_installed_sandbox.outcome }}"
+            }
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/check-ci-step-selection.py
-      - name: Record successful TUI and release verification evidence
+      - name: Record successful release package verification evidence
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
         with:
           kind: success
           workflow: verify.yml
-          job: verify-tui-release
+          job: verify-release-package
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Report TUI and release verification state
+      - name: Report release package verification state
         if: always()
         env:
           EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
           EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
         run: |
-          echo "TUI and release verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+          echo "release package verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
   verify-scoped-network-native:
     needs: plan-platforms
     if: >-
@@ -1531,7 +1618,7 @@ jobs:
     # Keep one exact required check identity on Draft and ready PRs.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, verify-platforms, verify-platform-tests, verify-app-server, verify-platform-native, verify-tui-release, verify-model-catalog, verify-integrity, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
+    needs: [plan-platforms, verify-platforms, verify-platform-tests, verify-app-server, verify-platform-native, verify-tui-runtime, verify-release-package, verify-model-catalog, verify-integrity, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1556,7 +1643,8 @@ jobs:
           PLATFORM_MATRIX: ${{ needs.plan-platforms.outputs.matrix }}
           PLATFORMS_REQUIRED: ${{ needs.plan-platforms.outputs.platforms_required }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
-          TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}
+          TUI_RUNTIME_RESULT: ${{ needs.verify-tui-runtime.result }}
+          RELEASE_PACKAGE_RESULT: ${{ needs.verify-release-package.result }}
           PLATFORM_TESTS_REQUIRED: ${{ needs.plan-platforms.outputs.platform_tests_required }}
           PLATFORM_TESTS_RESULT: ${{ needs.verify-platform-tests.result }}
           APP_SERVER_REQUIRED: ${{ needs.plan-platforms.outputs.app_server_required }}
@@ -1576,6 +1664,8 @@ jobs:
           printf '### General Rust tests: %s\n' "$PLATFORM_TESTS_RESULT" >> "$GITHUB_STEP_SUMMARY"
           printf '### App Server tests: %s\n' "$APP_SERVER_RESULT" >> "$GITHUB_STEP_SUMMARY"
           printf '### Windows native MXC verification: %s\n' "$NATIVE_WINDOWS_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          printf '### TUI runtime: %s\n' "$TUI_RUNTIME_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          printf '### Release/package: %s\n' "$RELEASE_PACKAGE_RESULT" >> "$GITHUB_STEP_SUMMARY"
           if [ "$MANAGED_CONNECT_REQUESTED" = true ]; then
             printf '### First-party CONNECT qualification: %s\n' "$MANAGED_CONNECT_RESULT" >> "$GITHUB_STEP_SUMMARY"
             if [ "$MANAGED_CONNECT_RESULT" != success ]; then
@@ -1708,15 +1798,14 @@ jobs:
             echo "::error::Unselected platform job had an unexpected result ($PLATFORM_RESULT)."
             exit 1
           fi
-          if [ "$RUN_TUI" = true ] || [ "$RUN_RELEASE" = true ]; then
-            if [ "$TUI_RELEASE_RESULT" != success ]; then
-              echo "::error::Required TUI/release checks did not pass ($TUI_RELEASE_RESULT)."
-              exit 1
-            fi
-          elif [ "$TUI_RELEASE_RESULT" != skipped ]; then
-            echo "::error::Unselected TUI/release job had an unexpected result ($TUI_RELEASE_RESULT)."
-            exit 1
-          fi
+          case "$RUN_TUI:$TUI_RUNTIME_RESULT" in
+            true:success|false:skipped) ;;
+            *) echo "::error::TUI runtime result does not match the planner requirement ($RUN_TUI:$TUI_RUNTIME_RESULT)."; exit 1 ;;
+          esac
+          case "$RUN_RELEASE:$RELEASE_PACKAGE_RESULT" in
+            true:success|false:skipped) ;;
+            *) echo "::error::Release/package result does not match the planner requirement ($RUN_RELEASE:$RELEASE_PACKAGE_RESULT)."; exit 1 ;;
+          esac
           if [ "$SCOPED_NETWORK_REQUIRED" = true ]; then
             if [ "$SCOPED_NETWORK_NATIVE_RESULT" != success ]; then
               echo "::error::Required native scoped-network Linux qualification did not pass ($SCOPED_NETWORK_NATIVE_RESULT)."

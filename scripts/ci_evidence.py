@@ -460,6 +460,10 @@ def decide(root: Path, *, workflow: str, job: str, matrix: dict,
         fingerprints=plan_fingerprints,
         selected_workflows={current_workflow},
         selected_lanes=lane_selection,
+        planner_outputs=(
+            {spec["planner_output"]: True}
+            if spec.get("planner_output") is not None else None
+        ),
         fallback=fallback,
     )
     current = plan["jobs"][full_id]

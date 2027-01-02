@@ -14,6 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("ci_job_plan", ROOT / "scripts/ci_job_plan.py")
 PLAN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PLAN)
+PLANNER_SPEC = importlib.util.spec_from_file_location(
+    "ci_impact_plan", ROOT / "scripts/plan-draft-ci.py"
+)
+PLANNER = importlib.util.module_from_spec(PLANNER_SPEC)
+PLANNER_SPEC.loader.exec_module(PLANNER)
 GATE_SPEC = importlib.util.spec_from_file_location(
     "check_verify_gate", ROOT / "scripts/check_verify_gate.py"
 )
@@ -37,7 +42,8 @@ class WorkflowRegistryTests(unittest.TestCase):
             "rehearse-local-install",
         )
         self.assertEqual(set(verify_jobs), {
-            "plan-platforms", "qualify-managed-connect", "verify-platforms", "verify-tui-release",
+            "plan-platforms", "qualify-managed-connect", "verify-platforms",
+            "verify-tui-runtime", "verify-release-package",
             "verify-platform-tests", "verify-app-server",
             "verify-platform-native", "verify-model-catalog", "verify-integrity",
             "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
@@ -84,14 +90,31 @@ class WorkflowRegistryTests(unittest.TestCase):
         self.assertIn("verify-platform-tests", gate)
         self.assertIn("verify-app-server", gate)
 
-    def test_tui_release_qualification_is_an_independent_platform_job(self):
+    def test_tui_runtime_and_release_package_are_independent_retryable_jobs(self):
         registry = PLAN.load_registry(ROOT)
         jobs = registry["workflows"]["verify.yml"]["jobs"]
-        self.assertEqual(jobs["verify-tui-release"]["depends_on"], ["plan-platforms", "verify-platforms"])
-        self.assertEqual(jobs["verify-tui-release"]["matrix_lanes"], jobs["verify-platforms"]["matrix_lanes"])
+        for job, planner_output in (
+            ("verify-tui-runtime", "run_tui"),
+            ("verify-release-package", "run_release"),
+        ):
+            self.assertEqual(jobs[job]["depends_on"], ["plan-platforms", "verify-platforms"])
+            self.assertEqual(jobs[job]["matrix_lanes"], jobs["verify-platforms"]["matrix_lanes"])
+            self.assertEqual(jobs[job]["planner_output"], planner_output)
         workflow = (ROOT / ".github/workflows/verify.yml").read_text(encoding="utf-8")
-        self.assertIn("job: verify-tui-release", workflow)
-        self.assertIn("TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}", workflow)
+        self.assertIn("job: verify-tui-runtime", workflow)
+        self.assertIn("job: verify-release-package", workflow)
+        self.assertIn("TUI_RUNTIME_RESULT: ${{ needs.verify-tui-runtime.result }}", workflow)
+        self.assertIn("RELEASE_PACKAGE_RESULT: ${{ needs.verify-release-package.result }}", workflow)
+        runtime = workflow.split("  verify-tui-runtime:\n", 1)[1].split(
+            "  verify-release-package:\n", 1
+        )[0]
+        release = workflow.split("  verify-release-package:\n", 1)[1].split(
+            "  verify-scoped-network-native:\n", 1
+        )[0]
+        self.assertIn("windows_debug_bundle_build", runtime)
+        self.assertNotIn("windows_release_bundle_build", runtime)
+        self.assertIn("windows_release_bundle_build", release)
+        self.assertNotIn("windows_tui_preview", release)
 
     def test_strategy_readme_is_explicitly_non_verification_input(self):
         registry = PLAN.load_registry(ROOT)
@@ -109,6 +132,7 @@ class WorkflowRegistryTests(unittest.TestCase):
         result = PLAN.plan_jobs(
             registry, [".github/workflows/README.md"],
             evidence=evidence, fingerprints=fingerprints,
+            planner_outputs={"run_tui": False, "run_release": False},
         )
         self.assertFalse(result["fallback"])
         self.assertEqual(result["unknown_paths"], [])
@@ -116,6 +140,11 @@ class WorkflowRegistryTests(unittest.TestCase):
             result["jobs"]["verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"]["state"],
             "reused",
         )
+        for component_job in ("verify-tui-runtime", "verify-release-package"):
+            self.assertEqual(
+                result["jobs"][f"verify.yml::{component_job}[os=ubuntu-22.04,run_catalog=true]"]["state"],
+                "skipped",
+            )
 
     def test_unregistered_future_job_blocks_the_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -211,7 +240,7 @@ class WorkflowRegistryTests(unittest.TestCase):
             original = workflow.read_text(encoding="utf-8")
             workflow.write_text(
                 original.replace(
-                    "verify-tui-release, verify-model-catalog, verify-integrity, verify-windows-native-mxc",
+                    "verify-tui-runtime, verify-release-package, verify-model-catalog, verify-integrity, verify-windows-native-mxc",
                     "verify-model-catalog, verify-integrity, verify-windows-native-mxc",
                     1,
                 ),
@@ -373,17 +402,22 @@ class IncrementalSelectionTests(unittest.TestCase):
         return evidence, fingerprints
 
     def plan_after_changed_inputs(self, paths, selected_lanes=None):
+        component_plan = PLANNER.classify_paths(paths)
+        planner_outputs = {
+            "run_tui": component_plan["run_tui"],
+            "run_release": component_plan["run_release"],
+        }
         evidence, fingerprints = self.prior_evidence()
         initial = PLAN.plan_jobs(
             self.registry, paths, evidence=evidence, fingerprints=fingerprints,
-            selected_lanes=selected_lanes,
+            selected_lanes=selected_lanes, planner_outputs=planner_outputs,
         )
         for job in initial["affected_jobs"]:
             if job in fingerprints:
                 fingerprints[job] += "-after-change"
         return PLAN.plan_jobs(
             self.registry, paths, evidence=evidence, fingerprints=fingerprints,
-            selected_lanes=selected_lanes,
+            selected_lanes=selected_lanes, planner_outputs=planner_outputs,
         )
 
     def test_core_suite_matrix_selection_tracks_registered_source_inputs(self):
@@ -578,8 +612,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (34, 13, 16, 5))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 61.8, places=1)
+                         (37, 16, 16, 5))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 56.8, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 
@@ -739,7 +773,11 @@ if __name__ == "__main__":
 class VerifyAggregateGateTests(unittest.TestCase):
     def test_catalog_only_change_requires_catalog_and_exactly_skips_unaffected_suites(self):
         registry = PLAN.load_registry(ROOT)
-        plan = {"registered_affected_jobs": ["verify.yml::verify-model-catalog"]}
+        plan = {
+            "registered_affected_jobs": ["verify.yml::verify-model-catalog"],
+            "run_tui": False,
+            "run_release": False,
+        }
         expected = GATE.expected_results(
             registry, plan, event="pull_request",
             manual_inputs={"qualify_managed_connect": False},

@@ -19,7 +19,7 @@ JOB_ENTRY_KEYS = {
 }
 OPTIONAL_JOB_ENTRY_KEYS = {
     "exclude_inputs", "manual_input", "max_age_hours", "matrix_lanes",
-    "matrix_lane_inputs", "matrix_output", "reusable",
+    "matrix_lane_inputs", "matrix_output", "planner_output", "reusable",
 }
 
 
@@ -408,6 +408,13 @@ def load_registry(repo_root: Path) -> dict:
                 raise ValueError(f"invalid evidence freshness for {full_id}")
             if "reusable" in spec and type(spec["reusable"]) is not bool:
                 raise ValueError(f"invalid evidence reuse policy for {full_id}")
+            if "planner_output" in spec and (
+                workflow_name != "verify.yml"
+                or spec["selection"] != "impact"
+                or not isinstance(spec["planner_output"], str)
+                or spec["planner_output"] not in {"run_tui", "run_release"}
+            ):
+                raise ValueError(f"invalid planner-selected Verify component for {full_id}")
             if "matrix_lanes" in spec:
                 lanes = spec["matrix_lanes"]
                 if (not isinstance(lanes, list) or not lanes
@@ -735,12 +742,18 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
               fingerprints: dict[str, str] | None = None,
               selected_workflows: set[str] | None = None,
               selected_lanes: dict[str, set[str]] | None = None,
+              planner_outputs: dict[str, bool] | None = None,
               fallback: bool = False) -> dict:
     """Select affected jobs, close dependencies, and require valid evidence otherwise."""
     evidence = evidence or {}
     fingerprints = fingerprints or {}
     selected_workflows = selected_workflows or set(registry["workflows"])
     selected_lanes = selected_lanes or {}
+    planner_outputs = planner_outputs or {}
+    if (not isinstance(planner_outputs, dict)
+            or any(key not in {"run_tui", "run_release"} or type(value) is not bool
+                   for key, value in planner_outputs.items())):
+        raise ValueError("invalid Verify planner component outputs")
     jobs = _job_instances(registry)
 
     changed = set(changed_paths)
@@ -820,6 +833,7 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
             auto = job["tier"] == "verification" and spec["selection"] in {"impact", "always"}
             old = evidence.get(full_id)
             fingerprint = fingerprints.get(full_id)
+            planner_output = spec.get("planner_output")
             dependencies_ready = all(
                 states[dependency]["state"] in {"reused", "unaffected"}
                 for dependency in job["input_dependencies"]
@@ -828,6 +842,9 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
                 state, reason = "not-applicable", "workflow trigger did not select this workflow"
             elif job["tier"] != "verification" or spec["selection"] in {"manual", "existing-trigger"}:
                 state, reason = "not-applicable", "preserved explicit or operational trigger"
+            elif (planner_output in planner_outputs
+                  and planner_outputs[planner_output] is False):
+                state, reason = "skipped", f"registered planner output {planner_output} disabled this component"
             elif spec["selection"] == "always":
                 state, reason = "execute", "registered planner or aggregate gate"
             elif conservative:

@@ -445,13 +445,18 @@ def build_plan(
                     registry,
                     changed_paths,
                     fallback=plan["fallback"],
+                    planner_outputs={
+                        "run_tui": plan["run_tui"],
+                        "run_release": plan["run_release"],
+                    },
                 )
                 lane_platforms = {
                     state["matrix"]["os"]
                     for job_id, state in job_plan["jobs"].items()
                     if job_id.startswith((
                         "verify.yml::verify-platforms[",
-                        "verify.yml::verify-tui-release[",
+                        "verify.yml::verify-tui-runtime[",
+                        "verify.yml::verify-release-package[",
                     ))
                     and job_id in job_plan["affected_jobs"]
                 }

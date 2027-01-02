@@ -62,6 +62,12 @@ def expected_results(registry: dict, plan: dict, *, event: str,
                 f"verify.yml::{job_id}" in affected_bases
                 if event == "pull_request" else True
             )
+            planner_output = spec.get("planner_output")
+            if planner_output is not None and event == "pull_request":
+                component_selected = _boolean(
+                    plan.get(planner_output), field=planner_output
+                )
+                selected = selected and component_selected
             state = "success" if selected else "skipped"
         else:
             raise ValueError(f"Verify job has no aggregate gate policy: {job_id}")

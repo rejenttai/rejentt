@@ -60,7 +60,8 @@ class AggregateGateTests(unittest.TestCase):
         app_server=None,
         connect_requested="false",
         connect="skipped",
-        tui_release=None,
+        tui_runtime=None,
+        release_package=None,
         event="pull_request",
         draft="false",
     ):
@@ -69,8 +70,10 @@ class AggregateGateTests(unittest.TestCase):
             run_tui = "false" if scope in {"docs", "model-catalog-only"} else "true"
         if run_release is None:
             run_release = "true" if scope in ("full", "linux-only", "windows-only", "macos-only", "app-server", "tui") else "false"
-        if tui_release is None:
-            tui_release = "success" if run_tui == "true" or run_release == "true" else "skipped"
+        if tui_runtime is None:
+            tui_runtime = "success" if run_tui == "true" else "skipped"
+        if release_package is None:
+            release_package = "success" if run_release == "true" else "skipped"
         if unverified_platforms is None:
             unverified_platforms = (
                 '[]' if release_qualification == "true" or event != "pull_request"
@@ -133,7 +136,8 @@ class AggregateGateTests(unittest.TestCase):
                 "PLATFORM_MATRIX": platform_matrix,
                 "PLATFORMS_REQUIRED": platforms_required,
                 "PLATFORM_RESULT": platform,
-                "TUI_RELEASE_RESULT": tui_release,
+                "TUI_RUNTIME_RESULT": tui_runtime,
+                "RELEASE_PACKAGE_RESULT": release_package,
                 "PLATFORM_TESTS_REQUIRED": platform_tests_required,
                 "PLATFORM_TESTS_RESULT": platform_tests,
                 "APP_SERVER_REQUIRED": app_server_required,
@@ -163,13 +167,15 @@ class AggregateGateTests(unittest.TestCase):
                     self.gate(native_windows=state)[0] == 0, state == "success"
                 )
 
-    def test_selected_tui_and_release_job_must_succeed_exactly(self):
+    def test_selected_tui_and_release_jobs_must_succeed_independently(self):
         for state in ("failure", "cancelled", "skipped", "pending", ""):
             with self.subTest(state=state):
-                self.assertNotEqual(self.gate(tui_release=state)[0], 0)
-        self.assertNotEqual(self.gate(scope="docs", tui_release="success")[0], 0)
+                self.assertNotEqual(self.gate(tui_runtime=state)[0], 0)
+                self.assertNotEqual(self.gate(release_package=state)[0], 0)
+        self.assertNotEqual(self.gate(scope="docs", tui_runtime="success")[0], 0)
+        self.assertNotEqual(self.gate(scope="docs", release_package="success")[0], 0)
         self.assertEqual(self.gate(
-            scope="docs", tui_release="skipped", platform="skipped",
+            scope="docs", tui_runtime="skipped", release_package="skipped", platform="skipped",
             platforms_required="false", native_windows="skipped", native_required="false",
             scoped_network_required="false", scoped_network_native="skipped",
         )[0], 0)
@@ -414,8 +420,11 @@ class AggregateGateTests(unittest.TestCase):
             native_job,
         )
         self.assertIn("SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}", source)
-        self.assertIn("TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}", source)
-        self.assertIn("verify-tui-release", source.split("  verify:\n", 1)[1].split("    runs-on:", 1)[0])
+        self.assertIn("TUI_RUNTIME_RESULT: ${{ needs.verify-tui-runtime.result }}", source)
+        self.assertIn("RELEASE_PACKAGE_RESULT: ${{ needs.verify-release-package.result }}", source)
+        gate = source.split("  verify:\n", 1)[1].split("    runs-on:", 1)[0]
+        self.assertIn("verify-tui-runtime", gate)
+        self.assertIn("verify-release-package", gate)
 
     def test_scoped_network_native_linux_job_is_required_when_linux_is_selected(self):
         self.assertEqual(self.gate(scoped_network_native="success")[0], 0)
@@ -497,14 +506,15 @@ class AggregateGateTests(unittest.TestCase):
         spec.loader.exec_module(checker)
         failures = checker.validate(
             "Windows",
+            component="tui",
             run_tui=True,
             run_release=False,
             release_qualification=False,
             outcomes={
+                "tui_dependency_boundary": "success",
                 "tui_interactive_host": "success",
-                "windows_bundle_build": "success",
+                "windows_debug_bundle_build": "success",
                 "windows_tui_preview": "skipped",
-                "windows_release_bundle": "skipped",
             },
         )
         self.assertEqual(failures, ["windows_tui_preview"])
@@ -516,35 +526,30 @@ class AggregateGateTests(unittest.TestCase):
         spec.loader.exec_module(checker)
 
         cases = (
-            ("Linux", True, True, False, {
-                "tui_headless_cli_build": "success", "tui_interactive_host": "success",
-                "linux_tui_runtime": "success", "linux_system_bwrap": "skipped"
-            }, [
-                "unix_release_bundle", "linux_release_native_prepare",
-                "linux_release_native_fs", "linux_release_native_network",
-                "linux_release_package_smoke",
-            ]),
-            ("Windows", False, False, False, {
-                "tui_interactive_host": "skipped", "windows_bundle_build": "skipped",
-                "windows_tui_preview": "skipped", "windows_release_bundle": "success"
-            }, ["windows_release_bundle"]),
-            ("Linux", False, True, True, {
-                "tui_headless_cli_build": "skipped", "tui_interactive_host": "skipped",
-                "linux_tui_runtime": "skipped", "unix_release_bundle": "success",
+            ("Linux", "tui", True, False, False, {
+                "tui_dependency_boundary": "success", "tui_headless_cli_build": "success",
+                "tui_interactive_host": "success", "linux_tui_runtime": "success",
+            }, []),
+            ("Windows", "tui", True, False, False, {
+                "tui_dependency_boundary": "success", "tui_interactive_host": "success",
+                "windows_debug_bundle_build": "success", "windows_tui_preview": "skipped",
+            }, ["windows_tui_preview"]),
+            ("Linux", "release", False, True, True, {
+                "tui_dependency_boundary": "success", "unix_release_bundle": "success",
                 "linux_release_native_prepare": "success", "linux_release_native_fs": "cancelled",
                 "linux_release_native_network": "success", "linux_release_package_smoke": "success",
                 "linux_system_bwrap": "success",
             }, ["linux_release_native_fs"]),
-            ("macOS", True, True, True, {
-                "tui_headless_cli_build": "success", "tui_interactive_host": "success",
-                "unix_release_bundle": "success", "macos_release_package_smoke": "success",
-                "macos_installed_sandbox": "success",
+            ("macOS", "release", False, True, True, {
+                "tui_dependency_boundary": "success", "unix_release_bundle": "success",
+                "macos_release_package_smoke": "success", "macos_installed_sandbox": "success",
             }, []),
         )
-        for platform, run_tui, run_release, qualification, outcomes, expected in cases:
+        for platform, component, run_tui, run_release, qualification, outcomes, expected in cases:
             with self.subTest(platform=platform, outcomes=outcomes):
                 failures = checker.validate(
                     platform,
+                    component=component,
                     run_tui=run_tui,
                     run_release=run_release,
                     release_qualification=qualification,
@@ -595,7 +600,7 @@ class WorkflowPlannerTests(unittest.TestCase):
     def test_platform_native_lane_builds_and_pins_bubblewrap_before_fixture_compile(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         native_job = source.split("  verify-platform-native:\n", 1)[1].split(
-            "\n  verify-tui-release:\n", 1
+            "\n  verify-tui-runtime:\n", 1
         )[0]
         build_helper = native_job.index(
             "cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap"
@@ -1043,6 +1048,20 @@ gh() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(posts, [])
 
+    def test_wfp_recovery_accepts_expanded_registered_workflow_inventory(self):
+        jobs = self.jobs_data()
+        for index in range(9, 23):
+            jobs["jobs"].append({
+                "id": 200 + index, "name": f"newly-registered-check-{index}",
+                "conclusion": "success", "status": "completed",
+                "run_id": self.run_id, "run_attempt": 1,
+                "head_sha": self.head, "steps": [],
+            })
+        jobs["total_count"] = len(jobs["jobs"])
+        result, posts = self.recover(jobs=jobs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
+
     def test_wfp_recovery_rejects_untrusted_stale_or_other_attempts(self):
         for changes in (
             {"head_repository": {"full_name": "fork/product"}},
@@ -1124,17 +1143,42 @@ gh() {
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/108/rerun"])
 
-    def test_existing_unstarted_mac_recovery_is_unchanged(self):
+    def test_expanded_unstarted_mac_native_lane_recovers_only_when_isolated(self):
         jobs = self.jobs_data()
         jobs["jobs"][-1]["conclusion"] = "success"
-        mac = next(job for job in jobs["jobs"] if job["name"] == "verify-platforms (macos-15, false)")
-        mac.update(conclusion="cancelled", steps=[])
+        mac = {
+            "id": 300, "name": "verify-platform-native (macos-15)",
+            "conclusion": "cancelled", "status": "completed", "runner_id": 0,
+            "run_id": self.run_id, "run_attempt": 1, "head_sha": self.head,
+            "steps": [],
+        }
+        jobs["jobs"].append(mac)
+        for index in range(21):
+            jobs["jobs"].append({
+                "id": 301 + index, "name": f"expanded-verify-job-{index}",
+                "conclusion": "success", "status": "completed",
+                "run_id": self.run_id, "run_attempt": 1,
+                "head_sha": self.head, "steps": [],
+            })
+        jobs["total_count"] = len(jobs["jobs"])
         for event in ("push", "pull_request"):
             result, posts = self.recover(jobs=jobs, run=self.run_data(event=event))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(posts, [f"FAKE_POST repos/owner/product/actions/jobs/{mac['id']}/rerun"])
-        mac["steps"] = [{"name": "Started"}]
-        result, posts = self.recover(jobs=jobs)
+        for mutation in (
+            {"steps": [{"name": "Started"}]}, {"runner_id": 42},
+            {"conclusion": "failure"},
+        ):
+            candidate = json.loads(json.dumps(jobs))
+            target = next(job for job in candidate["jobs"] if job["id"] == mac["id"])
+            target.update(mutation)
+            result, posts = self.recover(jobs=candidate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(posts, [])
+
+        unrelated_failure = json.loads(json.dumps(jobs))
+        unrelated_failure["jobs"][2]["conclusion"] = "failure"
+        result, posts = self.recover(jobs=unrelated_failure)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(posts, [])
 
