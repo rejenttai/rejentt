@@ -1242,8 +1242,19 @@ impl ProviderMenu {
         {
             return false;
         }
+        let question_options = request
+            .options
+            .iter()
+            .map(|option| safe_question_text(option))
+            .collect::<Vec<_>>();
+        if question_options
+            .iter()
+            .any(|option| option.trim().is_empty())
+        {
+            return false;
+        }
         self.question_text.clone_from(&request.question);
-        self.question_options.clone_from(&request.options);
+        self.question_options = question_options;
         self.question_prompt
             .set_text(safe_question_text(&self.question_text));
         self.question_suggestions
@@ -1317,6 +1328,7 @@ impl ProviderMenu {
         let value = value.trim();
         if value.len() > rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES
             || value.chars().any(char::is_control)
+            || safe_question_text(value) != value
         {
             return None;
         }
@@ -2714,6 +2726,44 @@ mod tests {
         assert!(panel.screen_x + f64::from(panel.width) <= 36.0);
         assert!(panel.screen_y + f64::from(panel.height) <= 14.0);
         assert!(menu.close_question(&app));
+    }
+
+    #[test]
+    fn agent_question_answers_the_sanitized_option_displayed_to_the_user() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert!(menu.open_question(
+            &app,
+            &AgentQuestionRequest {
+                question: "Choose a label".into(),
+                options: vec!["Approve\u{202e} later".into()],
+            },
+        ));
+
+        let frame = app.render().text();
+        assert!(frame.contains("1. Approve later"), "{frame}");
+        assert!(!frame.contains('\u{202e}'), "{frame}");
+        assert_eq!(
+            menu.question_answer("1"),
+            Some(AgentQuestionResponse::Answered("Approve later".into()))
+        );
+        assert_eq!(
+            menu.question_answer("Approve\u{202e} later"),
+            None,
+            "free-form replies containing hidden bidi controls are rejected"
+        );
+        assert!(menu.close_question(&app));
+        assert!(
+            !menu.open_question(
+                &app,
+                &AgentQuestionRequest {
+                    question: "Choose a label".into(),
+                    options: vec!["\u{202e}".into()],
+                },
+            ),
+            "a choice with no visible text cannot be presented"
+        );
     }
 
     #[test]
