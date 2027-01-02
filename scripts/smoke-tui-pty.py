@@ -2658,7 +2658,7 @@ def exercise_first_connection(binary, cli, local):
 
 
 def smoke_bare_nested_connect(cli):
-    """Use the real bare command path without provider credentials or requests."""
+    """Check the provider information child and parent palette without credentials."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         work = root / "workspace"
@@ -2674,40 +2674,40 @@ def smoke_bare_nested_connect(cli):
                 env={"HOME": directory, "XDG_CONFIG_HOME": directory, "PATH": os.defpath,
                      "TERM": "xterm-256color"},
             )
-            screen = StatusRow(80, rows=range(1, 25), track_prompt_marker=True, track_box=True)
-            empty = b"No manual model selected. /connect or rejentt setup."
-            screen.wait_for(master, empty, row=2, contains=True)
+            screen = StatusScreen(80, 24)
+            wait_for_screen_text(master, screen, "No model selected")
+            os.write(master, b"draft")
+            wait_for_screen_text(master, screen, "draft")
+            os.write(master, b"\x10connect")
+            wait_for_screen_text(master, screen, "Connect provider")
             # Opening the retained Core chat creates its empty session and lock
-            # before the user opens /connect. Snapshot that intentional startup
+            # before the provider list opens. Snapshot that intentional startup
             # state so this fixture only rejects writes caused by the menu.
             home_before_connect = tuple(
                 (path.relative_to(root).as_posix(), path.is_file(),
                  path.read_bytes() if path.is_file() else None)
                 for path in sorted(root.rglob("*"))
             )
-            os.write(master, b"draft\x1b[D\x1b[D")
-            screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
-            os.write(master, b"\x10connect")
-            screen.wait_for(master, b"> Connect", row=12, contains=True)
-            os.write(master, b"\r\r")
-            screen.wait_for(master, b"Connect: required key", row=7, contains=True)
-            screen.wait_for(master, b"Enter: choose", row=17, contains=True)
-            if b"draft" not in screen.rows[22] or not any(
-                empty in screen.rows[row] for row in range(1, 7)
-            ):
-                raise RuntimeError("Connect covered the whole chat")
-            if b"Commands" in screen.rows[10]:
-                raise RuntimeError("the parent palette remained visible under the active child")
-            os.write(master, b"ollama")
-            screen.wait_for(master, b"> ollama / manual local model", row=9, contains=True)
+            os.write(master, b"\r")
+            wait_for_screen_text(master, screen, "Search providers")
+            wait_for_screen_text(master, screen, "OpenAI (openai)")
+            os.write(master, b"\r")
+            wait_for_screen_text(master, screen, "Connection information")
+            wait_for_screen_text(master, screen, "No connection tested")
             os.write(master, b"\x1b")
-            screen.wait_for(master, b"> connect", row=11, contains=True)
-            screen.wait_for(master, b"> Connect", row=12, contains=True)
+            wait_for_screen_text(master, screen, "Search providers")
+            if any("Connection information" in row for row in screen.text_tail()):
+                raise RuntimeError("closing provider information did not restore the provider list")
+            if not any("move" in row and "Enter select" in row for row in screen.text_tail()):
+                raise RuntimeError("restored provider list lost its navigation footer")
             os.write(master, b"\x1b")
-            screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
+            wait_for_screen_text(master, screen, "Connect provider")
+            os.write(master, b"\x1b")
+            wait_for_screen_text(master, screen, "A native workspace for agent tasks")
+            wait_for_screen_text(master, screen, "draft")
             os.write(master, b"X")
-            screen.wait_for(master, b" > draXft", row=22, cursor=(22, 8))
-            os.write(master, b"\x1b")
+            wait_for_screen_text(master, screen, "draftX")
+            os.write(master, b"\x03")
             wait_for(master, b"\x1b[?1049l")
             if (process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original
                     or tuple(
