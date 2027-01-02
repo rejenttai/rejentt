@@ -44,6 +44,8 @@ This follows the pinned OpenCode native Rust TUI's separation between `routes/se
 
 The change preserves RejenttDark, the pinned OpenTUI 0.9.19 dependency, the shared native renderer, the composer draft, and transcript state. It adapts interaction behavior from the pinned MIT OpenCode source without copying implementation code, so it adds no upstream source notice beyond the existing OpenTUI attribution.
 
+Production chat uses the same `App::run` host path across platforms. On Windows, the pinned OpenTUI backend owns native console input, VT output, resize handling, and terminal restoration; the remote console bridge is retained only for the credential-free offline preview.
+
 ## Test references
 
 OpenCode's Rust tests exercise actual OpenTUI frames and input: `packages/cli-rs/crates/tui/tests/all/click_focus.rs`, `settings.rs`, `system_commands.rs`, `sessions.rs`, `tools.rs`, and `plugin_surface.rs`. Rejentt's deterministic rendered-frame, key/mouse, resize, and lifecycle tests are separate from these upstream references and provide Rejentt verification.

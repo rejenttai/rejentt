@@ -817,15 +817,6 @@ fn open_shell(
     } else {
         None
     };
-    #[cfg(all(windows, feature = "runtime-host"))]
-    let console = windows_console::Console::open()?;
-    #[cfg(all(windows, feature = "runtime-host"))]
-    let policy = crate::appearance::ColorPolicy::detect();
-    #[cfg(all(windows, feature = "runtime-host"))]
-    let (app, link) = console.app(policy.options())?;
-    #[cfg(all(windows, feature = "runtime-host"))]
-    policy.apply(&app)?;
-    #[cfg(not(all(windows, feature = "runtime-host")))]
     let app = crate::appearance::ColorPolicy::open()?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
@@ -846,9 +837,6 @@ fn open_shell(
             chat.borrow().resize_menu(_cx.app(), cols, rows);
         }
     });
-    #[cfg(all(windows, feature = "runtime-host"))]
-    let result = console.run(app, link);
-    #[cfg(not(all(windows, feature = "runtime-host")))]
     let result = app.run();
     #[cfg(feature = "runtime-host")]
     if let Some(chat) = chat {
