@@ -1012,8 +1012,7 @@ mod tests {
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         shell.draft.focus();
 
-        app.type_text("draftYก");
-        app.type_text("้");
+        app.feed("draftYก้".as_bytes());
         assert_eq!(shell.draft.text(), "draftYก้");
         assert_eq!(shell.draft.cursor_offset(), 7);
 
