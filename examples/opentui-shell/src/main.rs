@@ -1022,6 +1022,20 @@ mod tests {
     }
 
     #[test]
+    fn composer_unicode_after_caret_move_stays_at_the_insertion_point() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.focus();
+
+        app.type_text("draftY");
+        app.press("left");
+        app.feed("ก้".as_bytes());
+
+        assert_eq!(shell.draft.text(), "draftก้Y");
+        assert_eq!(shell.draft.cursor_offset(), 6);
+    }
+
+    #[test]
     fn native_focus_border_tracks_editor_without_resetting_draft() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
