@@ -318,9 +318,9 @@ After the planned operations, the CLI prompts for task control. Enter
 or `cancel` to stop. These control actions still run through the existing
 Harness and TaskSession lifecycle.
 
-`--max-actions` caps Harness actions (planned workspace operations and caller
-task-control actions) across all turns in this invocation; Ollama requests are
-not included in the displayed action count. If a normally completed turn has
+`--max-actions` caps Harness actions (planned workspace operations, owner
+interactions and caller task-control actions) across all turns in this
+invocation; Ollama requests are not included in the displayed action count. If a normally completed turn has
 failed or unknown checks and at least five action slots remain, Rejentt may
 request one reflection-informed correction plan per CLI invocation. A confirmed
 offline test failure requires at least six slots so the correction can also rerun
@@ -356,7 +356,8 @@ not prompts, workspace paths, or tool arguments. `--stream-events-jsonl` writes
 versioned JSONL event envelopes to stderr after each turn, with monotonically
 increasing sequence numbers and deduplicated activity-position updates. This
 CLI option exports task metadata; it does not stream model response text or
-tool output. Use `--model-usage-jsonl` separately for provider usage records.
+tool output. New envelopes use version 2; readers retain version 1 support.
+Use `--model-usage-jsonl` separately for provider usage records.
 
 For scripts, use `rejentt task --json` (with the usual task arguments). While
 running a task, stdout contains only versioned event JSONL, one JSON object
@@ -377,7 +378,7 @@ of the same invocation. Neither flag changes default output or the existing
 turn-boundary history projection.
 
 Add `--task-outcome-events` to `--json` to opt in to a final `task_outcome`
-event when a task reaches a known result. The version 1 event contains the
+event when a task reaches a known result. The version 2 event contains the
 task ID, last turn ID, and one of `paused`, `succeeded`, `failed`, or
 `cancelled`. A pause means the checkpoint was saved, not that the task
 succeeded; the checkpoint path is never in the event. A new resume invocation

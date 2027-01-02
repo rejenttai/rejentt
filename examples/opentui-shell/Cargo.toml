@@ -29,6 +29,9 @@ tempfile = "3.27"
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "=0.29.0", path = "../../vendor/crossterm-0.29.0", default-features = false, features = ["events", "windows", "bracketed-paste"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [[example]]
 name = "tui_windows_key_probe"
 required-features = ["runtime-host"]

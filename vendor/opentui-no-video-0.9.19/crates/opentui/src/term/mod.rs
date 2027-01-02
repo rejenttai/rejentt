@@ -22,6 +22,14 @@ use windows as os;
 pub use os::{Signals, Terminal, Waker, read, size, stop_process};
 pub(crate) use os::{WakePipe, restore_stderr, wait, wait_wakes, wait_writable};
 
+/// Returns and clears the Unix signal that ended the most recent local terminal session.
+///
+/// Applications that need conventional signal exit statuses can call this after `App::run` has restored the terminal.
+#[cfg(unix)]
+pub fn take_termination_signal() -> Option<i32> {
+    unix::take_termination_signal()
+}
+
 /// A process signal the host reacts to. Windows reports console control events and window size changes as these;
 /// it has no job control, so it never reports [`Signal::Suspend`] or [`Signal::Continue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

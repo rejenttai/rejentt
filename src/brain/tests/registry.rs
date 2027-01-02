@@ -173,6 +173,7 @@ fn provider_request_builders_keep_their_formats_with_registry_tools() {
             "managed_connect_read_only_exec",
             "exec_command",
             "write_stdin",
+            "ask_user",
             "complete_task"
         ]
     );

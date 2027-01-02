@@ -3,9 +3,11 @@
 
 use crate::{
     home_screen::{safe_session_title, RecentSession},
+    ui::{DialogFrame, DialogHost, DialogKind, DialogResult, DialogSlots, SelectState},
     Shell,
 };
 use opentui::prelude::*;
+use rejentt::agent_loop::{AgentQuestionRequest, AgentQuestionResponse};
 use rejentt::cli::{
     configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiReasoning,
     TuiWorkMode, TuiWorkspacePermission,
@@ -28,6 +30,10 @@ const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
 const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
 const DIALOG_INSET: u16 = 3;
 const FULL_NOTICE_ROWS: u16 = 5;
+// OpenTUI Input.max_length counts UTF-16 code units. A BMP scalar can use
+// three UTF-8 bytes for one unit, so this cap keeps every accepted answer
+// within the shared byte budget.
+const MAX_AGENT_QUESTION_INPUT_UNITS: usize = rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES / 3;
 const FULL_NOTICE: &str = "Full runs without a sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
 
 fn menu_hints_fit(cols: u16, rows: u16) -> bool {
@@ -36,6 +42,30 @@ fn menu_hints_fit(cols: u16, rows: u16) -> bool {
 
 fn full_notice_fits(cols: u16, rows: u16) -> bool {
     cols >= 44 && rows >= 16
+}
+
+fn safe_question_text(text: &str) -> String {
+    text.chars()
+        .filter_map(|character| match character {
+            '\n' => Some(character),
+            '\t' => Some(' '),
+            character
+                if character.is_control()
+                    || matches!(
+                        character,
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{feff}'
+                    ) =>
+            {
+                None
+            }
+            character => Some(character),
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,7 +161,7 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
 }
 
 struct BrowseLayout {
-    panel: View,
+    frame: DialogFrame,
     heading: Text,
     list: ScrollBox,
     full_notice: Text,
@@ -142,14 +172,12 @@ impl BrowseLayout {
         let geometry = browse_geometry(&self.heading, browser, cols, rows);
         self.full_notice
             .visible(browser.show_full_notice(cols, rows));
-        self.panel
-            .position(Edge::Left, geometry.left)
-            .position(Edge::Top, geometry.top)
-            .width(geometry.width)
-            .height(geometry.height);
-        crate::RejenttDark::menu_insets(
-            &self.panel,
-            DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
+        self.frame.place(
+            geometry.left,
+            geometry.top,
+            geometry.width,
+            geometry.height,
+            DIALOG_INSET,
             u16::from(!geometry.tight),
         );
         self.list
@@ -333,6 +361,7 @@ enum Target {
     WorkMode(TuiWorkMode),
     Reasoning(TuiReasoning),
     WorkspacePermission(TuiWorkspacePermission),
+    QuestionOption(usize),
     #[cfg(windows)]
     PreviewScroll(bool),
 }
@@ -360,6 +389,7 @@ impl Row {
             Target::Connect => "Find a provider to connect.",
             Target::FollowUpSettings => "Set how follow-up input is handled.",
             Target::FollowUp(_) => &self.description,
+            Target::QuestionOption(_) => &self.description,
             Target::WorkMode(TuiWorkMode::Build) => "Use your Build permission.",
             Target::WorkMode(TuiWorkMode::Plan) => "Plan without editing files.",
             Target::WorkspacePermission(TuiWorkspacePermission::Ask) => "Ask before file edits.",
@@ -389,17 +419,15 @@ struct RowWidgets {
 }
 
 type Activation = Rc<dyn Fn(&App)>;
+type DialogResultHandler = Rc<dyn Fn(&App, DialogResult)>;
 
 #[derive(Default)]
 struct Browser {
-    rows: Vec<Row>,
-    matches: Vec<usize>,
+    selection: SelectState<Row>,
     items: Vec<RowWidgets>,
-    selected_index: usize,
-    selected_target: Option<Target>,
-    query: String,
     generation: u64,
     on_activate: Option<Activation>,
+    wrap_rows: bool,
     full_disclosure: bool,
     browse_layout: Weak<BrowseLayout>,
     full_fit: bool,
@@ -409,16 +437,15 @@ struct Browser {
 impl Browser {
     fn show_full_notice(&self, cols: u16, rows: u16) -> bool {
         self.full_disclosure
-            && self.selected_target
-                == Some(Target::WorkspacePermission(
-                    TuiWorkspacePermission::FullAccess,
-                ))
+            && self.selection.selected().is_some_and(|row| {
+                row.target == Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+            })
             && full_notice_fits(cols, rows)
     }
 
     fn refresh_browse_layout(&self, app: &App) {
         if let Some(layout) = self.browse_layout.upgrade() {
-            if layout.panel.is_visible() && layout.list.is_visible() {
+            if layout.frame.view().is_visible() && layout.list.is_visible() {
                 let (cols, rows) = app.size();
                 layout.refresh(self, cols, rows);
             }
@@ -428,50 +455,34 @@ impl Browser {
     // Render real category headings separately from selectable rows. Use
     // OpenTUI's retained widgets, layout, mouse dispatch and scroll clipping.
     fn filter(state: &Rc<RefCell<Self>>, app: &App, query: &str, list: &ScrollBox, content: &View) {
-        let needle = query.trim().to_ascii_lowercase();
+        let needle = query.trim().to_lowercase();
         let mut browser = state.borrow_mut();
-        let previous = if browser.query == needle {
-            browser.selected_target.clone()
-        } else {
-            None
-        };
-        browser.query = needle.clone();
         browser.generation = browser.generation.wrapping_add(1);
         let generation = browser.generation;
         browser.full_fit = full_notice_fits(app.size().0, app.size().1);
         let full_fit = browser.full_fit;
-        let mut ranked: Vec<_> = browser
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                full_fit
-                    || row.target != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
-            })
-            .filter_map(|(index, row)| row_score(row, &needle).map(|score| (index, score)))
-            .collect();
-        if !needle.is_empty() {
-            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        }
-        browser.matches = ranked.into_iter().map(|(index, _)| index).collect();
-        let selected = previous
-            .and_then(|target| {
-                browser
-                    .matches
-                    .iter()
-                    .position(|&index| browser.rows[index].target == target)
-            })
-            .unwrap_or(0);
+        browser.selection.filter(
+            &needle,
+            |row, needle| {
+                {
+                    full_fit
+                        || row.target
+                            != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+                }
+                .then(|| row_score(row, needle))
+                .flatten()
+            },
+            |row| row.target.clone(),
+        );
         browser.items.clear();
-        browser.selected_index = 0;
-        browser.selected_target = None;
         content.clear();
         let theme = app.theme();
+        let wrap_rows = browser.wrap_rows;
         let mut previous = String::new();
         let mut line = 0;
-        let matches = browser.matches.clone();
+        let matches = browser.selection.visible_indices().to_vec();
         for (index, row_index) in matches.into_iter().enumerate() {
-            let row = &browser.rows[row_index];
+            let row = &browser.selection.options()[row_index];
             if needle.is_empty() && row.category != previous {
                 if !row.category.is_empty() {
                     if line != 0 {
@@ -493,11 +504,19 @@ impl Browser {
             let slash = browser.slash_popup;
             let setting = row.target == Target::FollowUpSettings;
             let label = Text::new(app, row.label.clone())
+                .wrap(if wrap_rows {
+                    WrapMode::Word
+                } else {
+                    WrapMode::None
+                })
                 .min_width(0)
+                .min_height(1)
                 .max_width(Length::percent(100.0))
-                .grow(if slash { 1.0 } else { 0.0 })
-                .shrink(if slash { 1.0 } else { 0.0 })
-                .truncate(true);
+                .grow(if slash || wrap_rows { 1.0 } else { 0.0 })
+                .shrink(if slash || wrap_rows { 1.0 } else { 0.0 });
+            if !wrap_rows {
+                label.truncate(true);
+            }
             let inline_detail = if slash || setting {
                 row.description.as_str()
             } else {
@@ -506,7 +525,7 @@ impl Browser {
             let detail = Text::new(app, inline_detail)
                 .fg(crate::RejenttDark::SECONDARY)
                 .min_width(0)
-                .grow(if slash { 0.0 } else { 1.0 })
+                .grow(if slash || wrap_rows { 0.0 } else { 1.0 })
                 .truncate(true);
             if slash {
                 detail
@@ -517,13 +536,16 @@ impl Browser {
             }
             let item = View::new(app)
                 .row()
-                .height(1)
+                .min_height(1)
                 .shrink(0.0)
                 .width(Length::percent(100.0))
                 .gap(1)
                 .padding_edge(Edge::Left, 2)
                 .child(&label)
                 .child(&detail);
+            if !wrap_rows {
+                item.height(1);
+            }
             let weak = Rc::downgrade(state);
             let scroll = list.clone();
             item.on_hover(move |cx, hovered| {
@@ -566,7 +588,8 @@ impl Browser {
                     cx.app().defer(move |cx| {
                         if weak.upgrade().is_some_and(|state| {
                             let browser = state.borrow();
-                            browser.generation == generation && browser.selected_index == index
+                            browser.generation == generation
+                                && browser.selection.selected_index() == index
                         }) {
                             activate(cx.app());
                         }
@@ -592,17 +615,16 @@ impl Browser {
             content.add(&Text::new(app, empty).fg(theme.muted).height(1).shrink(0.0));
         }
         list.scroll_to(0.0, 0.0);
+        let selected = browser.selection.selected_index();
         browser.select(app, list, selected);
     }
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
-        if index >= self.items.len() {
+        if !self.selection.select(index) || index >= self.items.len() {
             self.refresh_browse_layout(app);
             return;
         }
         let theme = app.theme();
-        self.selected_index = index;
-        self.selected_target = self.selected(index);
         for (position, item) in self.items.iter().enumerate() {
             let active = position == index;
             let background = if active {
@@ -641,26 +663,14 @@ impl Browser {
     }
 
     fn keep_selection_visible(&self, list: &ScrollBox) {
-        let Some(selected) = self.items.get(self.selected_index) else {
+        let Some(selected) = self.items.get(self.selection.selected_index()) else {
             return;
         };
-        let (_, offset) = list.scroll_position();
-        let height = f64::from(list.rect().height);
-        if height < 1.0 {
-            return;
-        }
-        let line = selected.line as f64;
-        if line < offset {
-            list.scroll_to(0.0, line);
-        } else if line + 1.0 > offset + height {
-            list.scroll_to(0.0, (line + 1.0 - height).max(0.0));
-        }
+        list.scroll_into_view(&selected.container);
     }
 
     fn selected_row(&self, index: usize) -> Option<&Row> {
-        self.matches
-            .get(index)
-            .and_then(|&index| self.rows.get(index))
+        self.selection.selected_at(index)
     }
 
     fn selected(&self, index: usize) -> Option<Target> {
@@ -672,7 +682,7 @@ impl Browser {
 // This dependency-free scorer reproduces the ordering intent, not fuzzysort's
 // exact numerical scores.
 fn match_score(text: &str, needle: &str) -> Option<u32> {
-    let folded = text.to_ascii_lowercase();
+    let folded = text.to_lowercase();
     if needle.is_empty() || folded == needle {
         return Some(1000);
     }
@@ -786,10 +796,19 @@ impl SlashMenu {
             self.close(app);
             return;
         };
-        self.browser.borrow_mut().rows = command_rows(busy, true);
+        self.browser
+            .borrow_mut()
+            .selection
+            .replace_preserving(command_rows(busy, true), |row| row.target.clone());
         let query = format!("/{query}");
         Browser::filter(&self.browser, app, &query, &self.list, &self.content);
-        let count = self.browser.borrow().matches.len().clamp(1, 10) as u16;
+        let count = self
+            .browser
+            .borrow()
+            .selection
+            .visible_indices()
+            .len()
+            .clamp(1, 10) as u16;
         self.open = true;
         self.shell.set_slash_rows(app, count);
     }
@@ -821,7 +840,6 @@ impl SlashMenu {
             self.open = false;
             let mut browser = self.browser.borrow_mut();
             browser.generation = browser.generation.wrapping_add(1);
-            browser.selected_target = None;
             self.shell.set_slash_rows(app, 0);
         }
     }
@@ -836,7 +854,7 @@ impl SlashMenu {
 
     pub(crate) fn selected(&self) -> Option<Command> {
         let browser = self.browser.borrow();
-        match browser.selected(browser.selected_index) {
+        match browser.selected(browser.selection.selected_index()) {
             Some(Target::Command(command)) => Some(command),
             _ => None,
         }
@@ -845,17 +863,11 @@ impl SlashMenu {
 
 fn move_browser_selection(browser: &Rc<RefCell<Browser>>, app: &App, list: &ScrollBox, down: bool) {
     let mut browser = browser.borrow_mut();
-    let count = browser.matches.len();
-    if count == 0 {
+    if !browser.selection.move_selection(down) {
         return;
     }
-    let selected = browser.selected_index;
-    let next = if down {
-        (selected + 1) % count
-    } else {
-        (selected + count - 1) % count
-    };
-    browser.select(app, list, next);
+    let selected = browser.selection.selected_index();
+    browser.select(app, list, selected);
 }
 
 enum Page {
@@ -922,9 +934,20 @@ struct BrowseSnapshot {
 
 pub(crate) struct ProviderMenu {
     shell: Shell,
-    backdrop: View,
+    host: DialogHost,
+    frame: DialogFrame,
     panel: View,
-    header: View,
+    question_frame: DialogFrame,
+    question_panel: View,
+    question_list: ScrollBox,
+    question_options_content: View,
+    question_browser: Rc<RefCell<Browser>>,
+    question_prompt: Text,
+    question_suggestions: Text,
+    question_input: Input,
+    question_open: bool,
+    question_text: String,
+    question_options: Vec<String>,
     heading: Text,
     escape: Text,
     input: Input,
@@ -935,6 +958,7 @@ pub(crate) struct ProviderMenu {
     browse_layout: Rc<BrowseLayout>,
     key_hints: Text,
     browser: Rc<RefCell<Browser>>,
+    result: RefCell<Option<DialogResultHandler>>,
     page: Page,
     browse_view: BrowseView,
     active_model: Option<SessionModelRoute>,
@@ -979,6 +1003,7 @@ impl ProviderMenu {
             .gap(1)
             .child(&input)
             .child(&escape);
+        let input_row = search.clone();
         let header = View::new(app)
             .column()
             .shrink(0.0)
@@ -997,6 +1022,13 @@ impl ProviderMenu {
             .min_height(0)
             .grow(1.0)
             .visible(false);
+        let hint = Text::new(app, "")
+            .fg(theme.muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .align(Alignment::Right)
+            .visible(false);
         let full_disclosure = Text::new(app, FULL_NOTICE)
             .fg(theme.foreground)
             .wrap(WrapMode::Word)
@@ -1009,30 +1041,99 @@ impl ProviderMenu {
             .truncate(true)
             .align(Alignment::Right)
             .visible(false);
-        let backdrop = View::new(app)
-            .absolute()
-            .position(Edge::Top, 0)
-            .position(Edge::Left, 0)
-            .z_index(2999)
-            .bg(crate::RejenttDark::MENU_OVERLAY)
-            .visible(false);
-        let panel = View::new(app)
+        let frame = DialogFrame::new(
+            app,
+            DialogSlots::default()
+                .header(header.clone())
+                .input_row(input_row)
+                .heading(heading.clone())
+                .input(input.clone())
+                .list(list.clone())
+                .details(details.clone())
+                .hint(hint),
+            [full_disclosure.as_any(), key_hints.as_any()],
+        );
+        let panel = frame.view().clone();
+        let question_heading = Text::new(app, "Agent question")
+            .bold()
+            .height(1)
+            .shrink(0.0)
+            .truncate(true);
+        let question_input = Input::new(app)
+            .height(1)
+            .shrink(0.0)
+            .grow(1.0)
+            .min_width(0)
+            .max_length(MAX_AGENT_QUESTION_INPUT_UNITS)
+            .colors(theme.foreground, theme.surface)
+            .focused_colors(theme.foreground, theme.surface)
+            .placeholder_color(crate::RejenttDark::SECONDARY);
+        let question_escape = Text::new(app, "esc")
+            .fg(crate::RejenttDark::SHORTCUT_KEY)
+            .bold()
+            .width(3)
+            .shrink(0.0);
+        let question_input_row = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .gap(1)
+            .child(&question_input)
+            .child(&question_escape);
+        let question_header = View::new(app)
             .column()
-            .absolute()
-            .z_index(3000)
-            .bg(theme.surface)
-            .border(crate::RejenttDark::BORDER)
-            .border_color(theme.border)
+            .shrink(0.0)
+            .child(&question_heading)
+            .child(&question_input_row);
+        let question_prompt = Text::new(app, "")
+            .fg(theme.foreground)
+            .wrap(WrapMode::Word)
             .min_height(0)
-            .child(&header)
-            .child(&list)
-            .child(&full_disclosure)
-            .child(&key_hints)
-            .child(&details)
+            .width(Length::percent(100.0));
+        let question_suggestions = Text::new(app, "Suggestions · ↑/↓ to choose · Enter to answer")
+            .fg(theme.muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
             .visible(false);
-        shell.root.child(&backdrop).child(&panel);
+        let question_options_content = View::new(app).column().width(Length::percent(100.0));
+        let question_content = View::new(app)
+            .column()
+            .width(Length::percent(100.0))
+            .gap(1)
+            .child(&question_prompt)
+            .child(&question_suggestions)
+            .child(&question_options_content);
+        let question_list = ScrollBox::new(app)
+            .axes(false, true)
+            .scrollbars(false)
+            .min_height(0)
+            .grow(1.0);
+        question_list.add(&question_content);
+        let question_browser = Rc::new(RefCell::new(Browser {
+            wrap_rows: true,
+            ..Browser::default()
+        }));
+        let question_hint = Text::new(app, "Type a reply · Enter sends · Esc dismisses")
+            .fg(theme.muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true);
+        let question_frame = DialogFrame::new(
+            app,
+            DialogSlots::default()
+                .header(question_header)
+                .input_row(question_input_row)
+                .heading(question_heading)
+                .input(question_input.clone())
+                .list(question_list.clone())
+                .hint(question_hint),
+            [],
+        );
+        let question_panel = question_frame.view().clone();
+        let host = DialogHost::new(app, &shell.root);
         let browse_layout = Rc::new(BrowseLayout {
-            panel: panel.clone(),
+            frame: frame.clone(),
             heading: heading.clone(),
             list: list.clone(),
             full_notice: full_disclosure.clone(),
@@ -1049,9 +1150,20 @@ impl ProviderMenu {
         });
         Self {
             shell: shell.clone(),
-            backdrop,
+            host,
+            frame,
             panel,
-            header,
+            question_frame,
+            question_panel,
+            question_list,
+            question_options_content,
+            question_browser,
+            question_prompt,
+            question_suggestions,
+            question_input,
+            question_open: false,
+            question_text: String::new(),
+            question_options: Vec::new(),
             heading,
             escape,
             input,
@@ -1062,6 +1174,7 @@ impl ProviderMenu {
             browse_layout,
             key_hints,
             browser,
+            result: RefCell::new(None),
             page: Page::Closed,
             browse_view: BrowseView::Commands,
             active_model: None,
@@ -1078,25 +1191,33 @@ impl ProviderMenu {
         }
     }
 
-    pub(crate) fn on_activate(&self, callback: impl Fn(&App) + 'static) {
-        self.browser.borrow_mut().on_activate = Some(Rc::new(callback));
-    }
-
-    pub(crate) fn on_dismiss(&self, callback: impl Fn(&App) + 'static) {
-        let callback: Activation = Rc::new(callback);
-        self.backdrop.on_click(move |cx, _event| {
-            cx.stop_propagation();
-            let dismiss = callback.clone();
-            cx.app().defer(move |cx| dismiss(cx.app()));
-        });
-    }
-
-    pub(crate) fn on_escape(&self, callback: impl Fn(&App) + 'static) {
-        let callback: Activation = Rc::new(callback);
+    pub(crate) fn on_result(&self, callback: impl Fn(&App, DialogResult) + 'static) {
+        let callback = Rc::new(callback);
+        *self.result.borrow_mut() = Some(callback.clone());
+        let host_callback = callback.clone();
+        self.host
+            .on_result(move |app, result| host_callback(app, result));
+        let submit_callback = callback.clone();
+        assert!(self
+            .frame
+            .on_submit(move |app, result| submit_callback(app, result)));
+        let question_submit_callback = callback.clone();
+        assert!(self
+            .question_frame
+            .on_submit(move |app, result| question_submit_callback(app, result)));
+        let question_selection_callback = callback.clone();
+        self.question_browser.borrow_mut().on_activate = Some(Rc::new(move |app| {
+            question_selection_callback(app, DialogResult::ActivateSelection);
+        }));
+        let selection_callback = callback.clone();
+        self.browser.borrow_mut().on_activate = Some(Rc::new(move |app| {
+            selection_callback(app, DialogResult::ActivateSelection)
+        }));
         self.escape.on_click(move |cx, _event| {
             cx.stop_propagation();
-            let escape = callback.clone();
-            cx.app().defer(move |cx| escape(cx.app()));
+            let callback = callback.clone();
+            cx.app()
+                .defer(move |cx| callback(cx.app(), DialogResult::Cancelled));
         });
     }
 
@@ -1107,7 +1228,172 @@ impl ProviderMenu {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        !matches!(self.page, Page::Closed)
+        self.host.is_open() && (self.question_open || !matches!(self.page, Page::Closed))
+    }
+
+    pub(crate) fn question_is_open(&self) -> bool {
+        self.question_open
+    }
+
+    pub(crate) fn open_question(&mut self, app: &App, request: &AgentQuestionRequest) -> bool {
+        if self.question_open
+            || request.question.trim().is_empty()
+            || request.options.len() > rejentt::agent_loop::MAX_AGENT_QUESTION_OPTIONS
+            || safe_question_text(&request.question) != request.question
+        {
+            return false;
+        }
+        let question_options = request
+            .options
+            .iter()
+            .map(|option| safe_question_text(option))
+            .collect::<Vec<_>>();
+        if question_options
+            .iter()
+            .any(|option| option.trim().is_empty())
+        {
+            return false;
+        }
+        self.question_text.clone_from(&request.question);
+        self.question_options = question_options;
+        self.question_prompt
+            .set_text(safe_question_text(&self.question_text));
+        self.question_suggestions
+            .visible(!self.question_options.is_empty());
+        self.question_options_content.clear();
+        let rows = self
+            .question_options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| Row {
+                label: format!("{}. {}", index + 1, safe_question_text(option)),
+                description: String::new(),
+                category: String::new(),
+                target: Target::QuestionOption(index),
+            })
+            .collect();
+        self.question_browser.borrow_mut().selection.replace(rows);
+        if self.question_options.is_empty() {
+            self.question_browser.borrow_mut().items.clear();
+            self.question_list.scroll_to(0.0, 0.0);
+        } else {
+            Browser::filter(
+                &self.question_browser,
+                app,
+                "",
+                &self.question_list,
+                &self.question_options_content,
+            );
+        }
+        self.question_frame.prompt_with_list(
+            "Agent question",
+            "Type an answer or choose a suggestion",
+            "Type a reply · Enter sends · Esc dismisses",
+        );
+        if !self.host.push(
+            "agent-question",
+            &self.question_panel,
+            self.question_frame.focus_target(),
+        ) {
+            self.clear_question_content();
+            return false;
+        }
+        self.question_open = true;
+        let (cols, rows) = app.size();
+        self.resize(cols, rows);
+        true
+    }
+
+    pub(crate) fn move_question_option(&mut self, app: &App, forward: bool) {
+        if !self.question_open || self.question_options.is_empty() {
+            return;
+        }
+        move_browser_selection(&self.question_browser, app, &self.question_list, forward);
+        let (cols, rows) = app.size();
+        self.resize(cols, rows);
+    }
+
+    pub(crate) fn scroll_question_page(&self, forward: bool) {
+        if !self.question_open {
+            return;
+        }
+        let page = (f64::from(self.question_list.rect().height) - 1.0).max(1.0);
+        self.question_list
+            .scroll_by(0.0, if forward { page } else { -page });
+    }
+
+    pub(crate) fn question_answer(&self, value: &str) -> Option<AgentQuestionResponse> {
+        if !self.question_open {
+            return None;
+        }
+        let value = value.trim();
+        if value.len() > rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES
+            || value.chars().any(char::is_control)
+            || safe_question_text(value) != value
+        {
+            return None;
+        }
+        let selected = if value.is_empty() {
+            self.question_options
+                .get(self.question_browser.borrow().selection.selected_index())
+        } else {
+            value
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| self.question_options.get(index))
+                .or_else(|| {
+                    self.question_options
+                        .iter()
+                        .find(|option| option.eq_ignore_ascii_case(value))
+                })
+        };
+        let answer = selected.map_or_else(|| value.to_owned(), Clone::clone);
+        if answer.is_empty() {
+            return None;
+        }
+        Some(AgentQuestionResponse::Answered(answer))
+    }
+
+    pub(crate) fn close_question(&mut self, app: &App) -> bool {
+        if !self.question_open || !self.host.pop_if_top("agent-question") {
+            return false;
+        }
+        self.question_open = false;
+        self.clear_question_content();
+        let (cols, rows) = app.size();
+        self.resize(cols, rows);
+        true
+    }
+
+    fn clear_question_content(&mut self) {
+        self.question_text.clear();
+        self.question_options.clear();
+        {
+            let mut browser = self.question_browser.borrow_mut();
+            browser.generation = browser.generation.wrapping_add(1);
+            browser.selection.replace(Vec::new());
+            browser.items.clear();
+        }
+        self.question_options_content.clear();
+        self.question_prompt.set_text("");
+        self.question_suggestions.visible(false);
+        self.question_input.set_value("");
+    }
+
+    pub(crate) fn input_has_focus(&self) -> bool {
+        self.input.is_focused()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn question_input_has_focus(&self) -> bool {
+        self.question_open && self.question_input.is_focused()
+    }
+
+    pub(crate) fn acknowledge(&self, app: &App) {
+        if let Some(callback) = self.result.borrow().clone() {
+            callback(app, DialogResult::Acknowledged);
+        }
     }
 
     pub(crate) fn resize_with_app(&self, app: &App, cols: u16, rows: u16) {
@@ -1131,7 +1417,29 @@ impl ProviderMenu {
         if !self.is_open() {
             return;
         }
-        self.backdrop.width(cols).height(rows);
+        if self.question_open {
+            let width = dialog_width(DIALOG_WIDTH, cols);
+            let inset = DIALOG_INSET.min(width.saturating_sub(1) / 2);
+            let inner = width.saturating_sub(2 + 2 * inset).max(1);
+            let mut body = wrapped_info_rows(&safe_question_text(&self.question_text), inner);
+            for (index, option) in self.question_options.iter().enumerate() {
+                let option = format!("{}. {}", index + 1, safe_question_text(option));
+                body = body.saturating_add(wrapped_info_rows(&option, inner));
+            }
+            body = body
+                .saturating_add(u16::from(!self.question_options.is_empty()))
+                .max(1);
+            let height = body.saturating_add(10).clamp(1, rows.max(1));
+            self.question_frame.place(
+                cols.saturating_sub(width) / 2,
+                rows.saturating_sub(height) / 2,
+                width,
+                height,
+                DIALOG_INSET,
+                u16::from(height >= 3),
+            );
+            return;
+        }
         let show_keys = matches!(self.page, Page::Browse) && menu_hints_fit(cols, rows);
         self.key_hints.visible(show_keys);
         if show_keys {
@@ -1156,14 +1464,12 @@ impl ProviderMenu {
             let height = body.saturating_add(6).clamp(1, rows.max(1));
             ((rows / 4).min(rows.saturating_sub(height)), height)
         };
-        self.panel
-            .position(Edge::Left, cols.saturating_sub(width) / 2)
-            .position(Edge::Top, top)
-            .width(width)
-            .height(height);
-        crate::RejenttDark::menu_insets(
-            &self.panel,
-            DIALOG_INSET.min(width.saturating_sub(1) / 2),
+        self.frame.place(
+            cols.saturating_sub(width) / 2,
+            top,
+            width,
+            height,
+            DIALOG_INSET,
             u16::from(height >= 3),
         );
         if let Page::Review(pending) = &self.page {
@@ -1172,63 +1478,91 @@ impl ProviderMenu {
     }
 
     fn show(&mut self, app: &App) {
-        self.backdrop.visible(true);
-        self.panel.visible(true);
+        let focus = self.frame.focus_target();
+        if !self.host.is_open() {
+            self.host.push("provider-menu", &self.panel, focus.clone());
+        } else {
+            self.host.set_focus_order(&self.panel, focus.clone());
+        }
         let (cols, rows) = app.size();
         self.resize(cols, rows);
-        self.input.focus();
+        if let Some(focus) = focus {
+            focus.focus();
+        } else {
+            app.blur();
+        }
     }
 
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
+        self.question_open = false;
+        self.clear_question_content();
         self.follow_up_submenu = false;
         self.history.clear();
-        self.panel.visible(false);
-        self.backdrop.visible(false);
+        let restored = self.host.clear();
         self.input.set_value("");
-        self.browser.borrow_mut().rows.clear();
+        self.browser.borrow_mut().selection.replace(Vec::new());
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         let (cols, rows) = app.size();
         self.shell.resize(cols, rows);
-        self.shell.draft.focus();
+        if !restored {
+            self.shell.draft.focus();
+        }
     }
 
     fn show_rows(&mut self, app: &App, view: BrowseView, rows: Vec<Row>) {
         self.page = Page::Browse;
         self.browse_view = view;
-        self.header.direction(FlexDirection::ColumnReverse);
+        self.frame.select(view.search_prompt());
         self.follow_up_submenu = false;
-        self.heading.set_text("").visible(false);
-        self.input.set_value("").placeholder(view.search_prompt());
-        self.list.visible(true).margin_edge(Edge::Top, 1);
-        self.details.visible(false);
         {
             let mut browser = self.browser.borrow_mut();
-            browser.rows = rows;
+            browser.selection.replace(rows);
             browser.full_disclosure = false;
-            browser.selected_target = None;
-            browser.query.clear();
         }
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         self.show(app);
     }
 
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
+        let kind = match &page {
+            Page::BuildApproval | Page::Review(_) => DialogKind::Confirm,
+            Page::ReasoningWait => DialogKind::Loading,
+            Page::Endpoint(_) | Page::AzureMapping(_) => DialogKind::Prompt,
+            Page::Closed | Page::Browse | Page::Info => DialogKind::Alert,
+        };
+        self.show_dialog(app, page, kind, title, hint, placeholder);
+    }
+
+    fn show_dialog(
+        &mut self,
+        app: &App,
+        page: Page,
+        kind: DialogKind,
+        title: &str,
+        body: &str,
+        placeholder: &str,
+    ) {
         self.page = page;
-        self.header.column();
         self.follow_up_submenu = false;
-        self.heading.set_text(title).visible(true);
-        self.input.set_value("").placeholder(placeholder);
-        self.list.visible(false);
-        self.details
-            .wrap(if matches!(self.page, Page::BuildApproval) {
-                WrapMode::Char
-            } else {
-                WrapMode::Word
-            });
-        self.details.set_text(hint);
-        self.details.visible(true);
-        self.browser.borrow_mut().rows.clear();
+        match kind {
+            DialogKind::Prompt => self.frame.prompt(title, body, placeholder),
+            DialogKind::Confirm => self.frame.confirm(
+                title,
+                body,
+                placeholder,
+                if matches!(self.page, Page::BuildApproval) {
+                    WrapMode::Char
+                } else {
+                    WrapMode::Word
+                },
+            ),
+            DialogKind::Alert => self.frame.alert(title, body, placeholder),
+            DialogKind::Loading => self.frame.loading(title, body),
+            DialogKind::Empty => self.frame.empty(title, body, placeholder),
+            DialogKind::Error => self.frame.error(title, body, placeholder),
+        }
+        self.browser.borrow_mut().selection.replace(Vec::new());
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         self.show(app);
     }
@@ -1286,7 +1620,10 @@ impl ProviderMenu {
             }
         }
         if matches!(self.page, Page::Browse) && self.browse_view == BrowseView::Commands {
-            self.browser.borrow_mut().rows = command_rows(busy, false);
+            self.browser
+                .borrow_mut()
+                .selection
+                .replace_preserving(command_rows(busy, false), |row| row.target.clone());
             Browser::filter(
                 &self.browser,
                 app,
@@ -1338,9 +1675,10 @@ impl ProviderMenu {
     fn open_sessions(&mut self, app: &App) {
         self.history.clear();
         if !self.session_list_available {
-            self.show_form(
+            self.show_dialog(
                 app,
                 Page::Info,
+                DialogKind::Error,
                 "Recent sessions",
                 "Saved sessions could not be loaded for this workspace.",
                 "Enter / Esc to close",
@@ -1348,9 +1686,10 @@ impl ProviderMenu {
             return;
         }
         if self.recent_sessions.is_empty() {
-            self.show_form(
+            self.show_dialog(
                 app,
                 Page::Info,
+                DialogKind::Empty,
                 "Recent sessions",
                 "No saved sessions are available in this workspace. Send a message to start a new chat.",
                 "Enter / Esc to close",
@@ -1415,9 +1754,12 @@ impl ProviderMenu {
         self.browser.borrow_mut().full_disclosure = show_full;
         self.resize(cols, height);
         let mut browser = self.browser.borrow_mut();
-        if let Some(chosen) = browser.matches.iter().position(|&index| {
-            browser.rows[index].target == Target::WorkspacePermission(self.build_permission)
-        }) {
+        let wanted = Target::WorkspacePermission(self.build_permission);
+        if browser
+            .selection
+            .select_key(&wanted, |row| row.target.clone())
+        {
+            let chosen = browser.selection.selected_index();
             browser.select(app, &self.list, chosen);
         }
     }
@@ -1570,8 +1912,8 @@ impl ProviderMenu {
         self.history.push(BrowseSnapshot {
             view: self.browse_view,
             query: self.input.value(),
-            rows: browser.rows.clone(),
-            selected: browser.selected_target.clone(),
+            rows: browser.selection.options().to_vec(),
+            selected: browser.selection.selected().map(|row| row.target.clone()),
             follow_up_submenu: self.follow_up_submenu,
         });
     }
@@ -1592,11 +1934,11 @@ impl ProviderMenu {
         );
         let mut browser = self.browser.borrow_mut();
         if let Some(target) = snapshot.selected {
-            if let Some(index) = browser
-                .matches
-                .iter()
-                .position(|&index| browser.rows[index].target == target)
+            if browser
+                .selection
+                .select_key(&target, |row| row.target.clone())
             {
+                let index = browser.selection.selected_index();
                 browser.select(app, &self.list, index);
             }
         }
@@ -1683,11 +2025,12 @@ impl ProviderMenu {
         }
         self.show_rows(app, BrowseView::Models, rows);
         let mut browser = self.browser.borrow_mut();
-        if let Some(chosen) = browser
-            .matches
-            .iter()
-            .position(|&i| current.as_ref() == Some(&browser.rows[i].target))
-        {
+        if current.as_ref().is_some_and(|target| {
+            browser
+                .selection
+                .select_key(target, |row| row.target.clone())
+        }) {
+            let chosen = browser.selection.selected_index();
             browser.select(app, &self.list, chosen);
         }
     }
@@ -1717,13 +2060,14 @@ impl ProviderMenu {
             return true;
         }
         let mut browser = self.browser.borrow_mut();
-        let count = browser.matches.len();
+        let count = browser.selection.visible_indices().len();
         if count == 0 {
             return true;
         }
+        let selected = browser.selection.selected_index();
         let index = match action {
-            "pageup" => (browser.selected_index + count - 10 % count) % count,
-            "pagedown" => (browser.selected_index + 10) % count,
+            "pageup" => (selected + count - 10 % count) % count,
+            "pagedown" => (selected + 10) % count,
             "home" => 0,
             "end" => count - 1,
             _ => return false,
@@ -1748,12 +2092,13 @@ impl ProviderMenu {
             return true;
         }
         let mut browser = self.browser.borrow_mut();
-        let count = browser.matches.len();
+        let count = browser.selection.visible_indices().len();
+        let selected = browser.selection.selected_index();
         for step in 1..=count {
             let index = if forward {
-                (browser.selected_index + step) % count
+                (selected + step) % count
             } else {
-                (browser.selected_index + count - step) % count
+                (selected + count - step) % count
             };
             if matches!(
                 browser.selected(index),
@@ -1783,7 +2128,7 @@ impl ProviderMenu {
                 }
                 let target = {
                     let browser = self.browser.borrow();
-                    browser.selected(browser.selected_index)
+                    browser.selected(browser.selection.selected_index())
                 };
                 match target {
                     #[cfg(windows)]
@@ -1820,6 +2165,7 @@ impl ProviderMenu {
                         }
                     }
                     Some(Target::Session(id)) => return MenuAction::ResumeSession(id),
+                    Some(Target::QuestionOption(_)) => return MenuAction::Stay,
                     Some(Target::Reasoning(choice)) => {
                         if !self.busy {
                             return MenuAction::SetReasoning(choice);
@@ -1966,9 +2312,13 @@ impl ProviderMenu {
     }
 
     fn credential_settings_error(&mut self, app: &App) {
-        self.info(
+        self.show_dialog(
             app,
+            Page::Info,
+            DialogKind::Error,
+            "Connection information",
             "Cannot read provider credentials or model settings. Run rejentt setup --status.",
+            "Enter / Esc to close",
         );
     }
 
@@ -2021,7 +2371,14 @@ impl ProviderMenu {
                 "",
                 "Type YES and Enter to save",
             ),
-            Err(_) => self.info(app, "Invalid profile or endpoint. No profile was saved."),
+            Err(_) => self.show_dialog(
+                app,
+                Page::Info,
+                DialogKind::Error,
+                "Connection information",
+                "Invalid profile or endpoint. No profile was saved.",
+                "Enter / Esc to close",
+            ),
         }
     }
 }
@@ -2244,6 +2601,251 @@ mod tests {
     }
 
     #[test]
+    fn no_input_dialog_acknowledgement_reports_a_neutral_result() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let observed = results.clone();
+        menu.on_result(move |_app, result| observed.borrow_mut().push(result));
+        menu.open_command(
+            &app,
+            Command::Sessions,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+
+        menu.acknowledge(&app);
+
+        assert_eq!(*results.borrow(), vec![DialogResult::Acknowledged]);
+    }
+
+    #[test]
+    fn agent_question_stacks_over_menu_and_restores_its_search_focus() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("保留した下書き");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let observed = results.clone();
+        menu.on_result(move |_app, result| observed.borrow_mut().push(result));
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        assert!(menu.input.is_focused());
+
+        let request = AgentQuestionRequest {
+            question: "Which label should be used? 日本語".into(),
+            options: vec!["Short name".into(), "Detailed name".into()],
+        };
+        assert!(menu.open_question(&app, &request));
+        app.render();
+        let frame = app.render().text();
+        assert!(frame.contains("Agent question"), "{frame}");
+        assert!(frame.contains("日本語"), "{frame}");
+        assert!(frame.contains("Short name"), "{frame}");
+        assert!(frame.contains("Detailed name"), "{frame}");
+        assert!(menu.question_input.is_focused());
+        assert_eq!(
+            menu.question_answer("2"),
+            Some(AgentQuestionResponse::Answered("Detailed name".into()))
+        );
+        menu.move_question_option(&app, true);
+        let next_option = app.render().text();
+        assert!(next_option.contains("Detailed name"), "{next_option}");
+        assert_eq!(
+            menu.question_answer(""),
+            Some(AgentQuestionResponse::Answered("Detailed name".into())),
+            "Enter with an empty reply accepts the selected suggestion"
+        );
+        let row = menu.question_browser.borrow().items[0].container.rect();
+        app.click(row.screen_x as u16 + 1, row.screen_y as u16);
+        assert_eq!(*results.borrow(), vec![DialogResult::ActivateSelection]);
+        assert_eq!(
+            menu.question_answer(""),
+            Some(AgentQuestionResponse::Answered("Short name".into())),
+            "clicking an option selects it through the neutral result contract"
+        );
+
+        app.resize(36, 14);
+        menu.resize(36, 14);
+        let compact = app.render().text();
+        let question_rect = menu.question_frame.view().rect();
+        assert!(compact.contains("Agent question"), "{compact}");
+        assert!(question_rect.screen_x + f64::from(question_rect.width) <= 36.0);
+        assert!(question_rect.screen_y + f64::from(question_rect.height) <= 14.0);
+        assert!(menu.close_question(&app));
+
+        assert!(
+            menu.is_open(),
+            "the parent provider menu remains on the stack"
+        );
+        assert!(!menu.question_is_open());
+        assert!(menu.input.is_focused(), "focus returns to the parent menu");
+        app.render();
+        let menu_rect = menu.frame.view().rect();
+        assert!(menu_rect.screen_x + f64::from(menu_rect.width) <= 36.0);
+        assert!(menu_rect.screen_y + f64::from(menu_rect.height) <= 14.0);
+        assert_eq!(shell.draft.text(), "保留した下書き");
+    }
+
+    #[test]
+    fn long_agent_question_keeps_selected_suggestions_visible_in_a_compact_terminal() {
+        let app = TestApp::new(36, 14);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let request = AgentQuestionRequest {
+            question: "Which label should be used? 日本語 ".repeat(35),
+            options: (0..8)
+                .map(|index| format!("Detailed option {index} {}", "説明".repeat(28)))
+                .collect(),
+        };
+        assert!(menu.open_question(&app, &request));
+        let initial = app.render().text();
+        assert!(initial.contains("Which label should be used?"), "{initial}");
+
+        for _ in 0..7 {
+            menu.move_question_option(&app, true);
+            app.render();
+        }
+        let viewport = menu.question_list.rect();
+        let selected = menu.question_browser.borrow().items[7].container.rect();
+        assert!(menu.question_list.scroll_position().1 > 0.0);
+        assert!(selected.screen_y >= viewport.screen_y);
+        assert!(
+            selected.screen_y + f64::from(selected.height)
+                <= viewport.screen_y + f64::from(viewport.height),
+            "selected option should remain inside the scroll viewport: {selected:?} / {viewport:?}"
+        );
+
+        let panel = menu.question_frame.view().rect();
+        assert!(panel.screen_x + f64::from(panel.width) <= 36.0);
+        assert!(panel.screen_y + f64::from(panel.height) <= 14.0);
+        assert!(menu.close_question(&app));
+    }
+
+    #[test]
+    fn agent_question_answers_the_sanitized_option_displayed_to_the_user() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert!(menu.open_question(
+            &app,
+            &AgentQuestionRequest {
+                question: "Choose a label".into(),
+                options: vec!["Approve\u{202e} later".into()],
+            },
+        ));
+
+        let frame = app.render().text();
+        assert!(frame.contains("1. Approve later"), "{frame}");
+        assert!(!frame.contains('\u{202e}'), "{frame}");
+        assert_eq!(
+            menu.question_answer("1"),
+            Some(AgentQuestionResponse::Answered("Approve later".into()))
+        );
+        assert_eq!(
+            menu.question_answer("Approve\u{202e} later"),
+            None,
+            "free-form replies containing hidden bidi controls are rejected"
+        );
+        assert!(menu.close_question(&app));
+        assert!(
+            !menu.open_question(
+                &app,
+                &AgentQuestionRequest {
+                    question: "Choose a label".into(),
+                    options: vec!["\u{202e}".into()],
+                },
+            ),
+            "a choice with no visible text cannot be presented"
+        );
+        assert!(
+            !menu.open_question(
+                &app,
+                &AgentQuestionRequest {
+                    question: "bad\u{202e}prompt".into(),
+                    options: vec!["Approve later".into()],
+                },
+            ),
+            "a prompt changed by display sanitization cannot be presented"
+        );
+    }
+
+    #[test]
+    fn freeform_agent_question_hides_the_optional_suggestion_empty_state() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert!(menu.open_question(
+            &app,
+            &AgentQuestionRequest {
+                question: "What should the label be?".into(),
+                options: Vec::new(),
+            },
+        ));
+
+        let frame = app.render().text();
+        assert!(frame.contains("What should the label be?"), "{frame}");
+        assert!(frame.contains("Type a reply"), "{frame}");
+        assert!(!frame.contains("No items available"), "{frame}");
+        assert!(menu.question_input_has_focus());
+        assert!(menu.close_question(&app));
+    }
+
+    #[test]
+    fn freeform_cjk_answer_stays_within_the_utf8_byte_budget() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert!(menu.open_question(
+            &app,
+            &AgentQuestionRequest {
+                question: "Which label should be used?".into(),
+                options: Vec::new(),
+            },
+        ));
+
+        menu.question_input.insert("界".repeat(2_000));
+        let answer = menu.question_input.value();
+        assert_eq!(answer.chars().count(), MAX_AGENT_QUESTION_INPUT_UNITS);
+        assert!(answer.len() <= rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES);
+        assert!(matches!(
+            menu.question_answer(&answer),
+            Some(AgentQuestionResponse::Answered(value)) if value == answer
+        ));
+        assert!(menu.close_question(&app));
+    }
+
+    #[test]
+    fn mouse_selection_reports_a_neutral_result_before_owner_activation() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let observed = results.clone();
+        menu.on_result(move |_app, result| observed.borrow_mut().push(result));
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        let row = menu.browser.borrow().items[0].label.rect();
+
+        app.click(row.screen_x as u16, row.screen_y as u16);
+
+        assert_eq!(*results.borrow(), vec![DialogResult::ActivateSelection]);
+        assert!(menu.is_open());
+    }
+
+    #[test]
     fn recent_session_picker_does_not_confuse_load_failure_with_empty_state() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -2291,10 +2893,10 @@ mod tests {
         assert!(shell.composer.is_visible());
         assert_eq!(menu.panel.rect().width, 60.0);
         menu.move_selection(&app, true);
-        assert_eq!(menu.browser.borrow().selected_index, 1);
+        assert_eq!(menu.browser.borrow().selection.selected_index(), 1);
         app.paste("az");
         app.render();
-        assert_eq!(menu.browser.borrow().matches.len(), 1);
+        assert_eq!(menu.browser.borrow().selection.visible_indices().len(), 1);
         assert!(matches!(
             menu.browser.borrow().selected(0),
             Some(Target::Provider(id)) if id == "azure"
@@ -2303,6 +2905,41 @@ mod tests {
         assert_eq!(shell.draft.text(), "retained draft");
         assert!(shell.draft.is_focused());
         assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn search_matches_unicode_letter_case_in_visible_provider_rows() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.show_rows(
+            &app,
+            BrowseView::Providers,
+            vec![
+                Row {
+                    label: "Café AI".into(),
+                    description: "Provider connection".into(),
+                    category: "Services".into(),
+                    target: Target::Provider("cafe-ai".into()),
+                },
+                Row {
+                    label: "Azure".into(),
+                    description: "Cloud endpoint".into(),
+                    category: "Services".into(),
+                    target: Target::Provider("azure".into()),
+                },
+            ],
+        );
+
+        app.paste("CAFÉ");
+        let frame = app.render().text();
+
+        assert!(frame.contains("Café AI"), "{frame}");
+        assert_eq!(menu.browser.borrow().selection.visible_indices().len(), 1);
+        assert!(matches!(
+            menu.browser.borrow().selected(0),
+            Some(Target::Provider(id)) if id == "cafe-ai"
+        ));
     }
 
     #[test]
@@ -2321,14 +2958,14 @@ mod tests {
         );
         {
             let browser = menu.browser.borrow();
-            assert_eq!(browser.rows.len(), 1);
-            assert_eq!(browser.rows[0].label, "Follow-up behavior");
-            assert_eq!(browser.rows[0].description, "Queue ↵");
+            assert_eq!(browser.selection.options().len(), 1);
+            assert_eq!(browser.selection.options()[0].label, "Follow-up behavior");
+            assert_eq!(browser.selection.options()[0].description, "Queue ↵");
         }
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
-        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 2);
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 1);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 1);
         assert!(!menu.back(&app));
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -2358,7 +2995,11 @@ mod tests {
         assert!(!frame.text().contains("/connect"));
         Browser::filter(&menu.browser, &app, "/models", &menu.list, &menu.content);
         assert_eq!(
-            menu.browser.borrow().selected_target,
+            menu.browser
+                .borrow()
+                .selection
+                .selected()
+                .map(|row| row.target.clone()),
             Some(Target::Command(Command::Models))
         );
         assert!(!app.render().text().contains("/models"));
@@ -2383,21 +3024,27 @@ mod tests {
             FollowUpCapabilities::default(),
             false,
         );
-        assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 8);
+        assert!(menu.host.is_open());
+        assert_eq!(menu.browser.borrow().selection.options().len(), 8);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
-        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert_eq!(
+            menu.browser.borrow().selection.options()[0].label,
+            "Follow-up behavior"
+        );
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
-        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 2);
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert_eq!(
+            menu.browser.borrow().selection.options()[0].label,
+            "Follow-up behavior"
+        );
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 8);
-        assert_eq!(menu.browser.borrow().selected_index, 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 8);
+        assert_eq!(menu.browser.borrow().selection.selected_index(), 2);
         menu.close(&app);
-        assert!(!menu.backdrop.is_visible());
+        assert!(!menu.host.is_open());
         assert_eq!(shell.draft.text(), "retained draft");
     }
 
@@ -2466,7 +3113,7 @@ mod tests {
             TuiReasoning::Thinking,
         );
         app.render();
-        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 2);
         assert!(matches!(
             menu.activate(&app),
             MenuAction::SetReasoning(TuiReasoning::Thinking)
@@ -2701,11 +3348,22 @@ mod tests {
         app.render();
         assert!(matches!(menu.activate(&app), MenuAction::OpenReasoning));
         menu.open_reasoning_wait(&app, "Checking model options…");
+        let loading = app.render().text();
+        assert!(loading.contains("Checking model options…"));
+        assert!(!menu.input.is_shown());
+        assert!(!menu.input.is_focused());
+        app.paste("must not be discarded");
+        assert_eq!(menu.input.value(), "");
+        assert_eq!(shell.draft.text(), "");
+
         menu.show_reasoning(
             &app,
             vec![TuiReasoning::Default, TuiReasoning::Thinking],
             TuiReasoning::Default,
         );
+        assert!(menu.input.is_focused());
+        app.press("tab");
+        assert!(menu.input.is_focused());
         assert!(menu.back(&app));
         assert_eq!(menu.browse_view, BrowseView::Commands);
         assert_eq!(menu.input.value(), "reasoning");
@@ -2745,10 +3403,16 @@ mod tests {
         app.resize(44, 15);
         menu.resize_with_app(&app, 44, 15);
         assert!(!app.render().text().contains("Full runs without a sandbox."));
-        assert!(menu.browser.borrow().matches.iter().all(|&index| {
-            menu.browser.borrow().rows[index].target
-                != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
-        }));
+        assert!(menu
+            .browser
+            .borrow()
+            .selection
+            .visible_indices()
+            .iter()
+            .all(|&index| {
+                menu.browser.borrow().selection.options()[index].target
+                    != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+            }));
         app.resize(44, 16);
         menu.resize_with_app(&app, 44, 16);
         menu.navigate_list(&app, "end");
@@ -2817,7 +3481,10 @@ mod tests {
         );
         menu.borrow_mut().activate(&app);
         let weak = Rc::downgrade(&menu);
-        menu.borrow().on_escape(move |app| {
+        menu.borrow().on_result(move |app, result| {
+            if result != DialogResult::Cancelled {
+                return;
+            }
             let menu = weak.upgrade().unwrap();
             assert!(menu.borrow_mut().back(app));
         });
@@ -3030,7 +3697,13 @@ mod tests {
         slash.refresh(&app, "/", false);
         slash.move_selection(&app, true);
         assert_eq!(slash.selected(), Some(Command::Models));
-        slash.browser.borrow_mut().rows.reverse();
+        let mut rows = slash.browser.borrow().selection.options().to_vec();
+        rows.reverse();
+        slash
+            .browser
+            .borrow_mut()
+            .selection
+            .replace_preserving(rows, |row| row.target.clone());
         Browser::filter(&slash.browser, &app, "/", &slash.list, &slash.content);
         assert_eq!(slash.selected(), Some(Command::Models));
     }
@@ -3086,5 +3759,94 @@ mod tests {
         assert_eq!(provider_category("azure"), "Services");
         assert!(matches_query("OpenRouter", "opr"));
         assert!(!matches_query("Azure", "op"));
+    }
+
+    #[test]
+    fn closing_a_dialog_restores_the_widget_that_opened_it() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.transcript.focus();
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        assert!(menu.input.is_focused());
+
+        menu.close(&app);
+
+        assert!(shell.transcript.is_focused());
+    }
+
+    #[test]
+    fn escape_restores_composer_focus_with_home_screen_mounted() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("draft");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let home = crate::home_screen::HomeScreen::mount(&app, &shell, None, &[], true, 0);
+        let owner = Rc::new(RefCell::new(None::<ProviderMenu>));
+        let weak_owner = Rc::downgrade(&owner);
+        menu.on_result(move |app, result| {
+            if result == DialogResult::Cancelled {
+                if let Some(owner) = weak_owner.upgrade() {
+                    if let Some(menu) = owner.borrow_mut().as_mut() {
+                        menu.close(app);
+                    }
+                }
+            }
+        });
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        *owner.borrow_mut() = Some(menu);
+        app.render();
+        assert!(owner
+            .borrow()
+            .as_ref()
+            .is_some_and(|menu| menu.input.is_focused()));
+
+        app.press("esc");
+        assert!(owner.borrow().as_ref().is_some_and(|menu| !menu.is_open()));
+        assert!(shell.draft.is_focused());
+        app.type_text("Y");
+
+        assert_eq!(shell.draft.text(), "draftY");
+        assert!(shell.draft.is_focused());
+        assert!(app.render().text().contains("draftY"));
+        app.type_text("ก้");
+        assert_eq!(shell.draft.text(), "draftYก้");
+        app.press("backspace");
+        assert_eq!(shell.draft.text(), "draftY");
+        assert!(shell.draft.is_focused());
+        home.dismiss();
+    }
+
+    #[test]
+    fn first_tab_after_open_keeps_focus_in_provider_menu_search_input() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        assert!(menu.input.is_focused());
+
+        app.press("tab");
+        app.paste("commands");
+
+        assert!(menu.input.is_focused());
+        assert_eq!(menu.input.value(), "commands");
+        assert_eq!(shell.draft.text(), "");
     }
 }

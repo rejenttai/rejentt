@@ -252,6 +252,7 @@ pub(super) fn execute_workspace_action_with_revision(
         | WorkspaceAction::Complete { .. }
         | WorkspaceAction::Continue
         | WorkspaceAction::Cancel
+        | WorkspaceAction::AskUser { .. }
         | WorkspaceAction::Extension { .. }
         | WorkspaceAction::Unsupported { .. } => {
             unreachable!("only workspace actions are dispatched to this module")

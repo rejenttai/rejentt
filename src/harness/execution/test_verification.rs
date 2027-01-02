@@ -132,6 +132,7 @@ pub(crate) fn task_test_verification(
             | TurnActivitySummary::TreeTextSearched { .. }
             | TurnActivitySummary::Completed
             | TurnActivitySummary::Continued
+            | TurnActivitySummary::AgentQuestion
             | TurnActivitySummary::BudgetExhausted { .. }
             | TurnActivitySummary::Cancelled => {}
         }

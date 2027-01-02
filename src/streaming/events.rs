@@ -2,7 +2,10 @@ use crate::task_lifecycle::{TaskActivityKind, TaskState, TurnState};
 pub use rejentt_sandbox::ProcessOutputStream;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const STREAM_ENVELOPE_VERSION: u8 = 1;
+/// Current JSONL event contract. Version 1 remains readable for stored files.
+pub(crate) const STREAM_ENVELOPE_VERSION: u8 = 2;
+
+pub(crate) const MIN_SUPPORTED_STREAM_ENVELOPE_VERSION: u8 = 1;
 
 /// A stream-local monotonic sequence. It is not a TaskSession history position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +14,29 @@ pub struct StreamEnvelope {
     pub sequence: u64,
     #[serde(flatten)]
     pub event: StreamEvent,
+}
+
+impl StreamEnvelope {
+    /// Version 2 adds provider-exposed owner-question progress and detail.
+    /// Version 1 must not carry either strict-enum value.
+    pub(crate) fn requires_v2(&self) -> bool {
+        matches!(
+            &self.event,
+            StreamEvent::TaskToolProgress {
+                phase: ToolProgressPhase::AwaitingUser,
+                ..
+            } | StreamEvent::TaskToolProgress {
+                detail: Some(super::ToolPresentationDetail::AgentQuestion { .. }),
+                ..
+            } | StreamEvent::TaskActivityRecorded {
+                kind: TaskActivityKind::AgentQuestion,
+                ..
+            } | StreamEvent::TaskToolDetailPart {
+                field: super::ToolDetailField::AgentQuestion | super::ToolDetailField::AgentAnswer,
+                ..
+            }
+        )
+    }
 }
 
 /// The presentation protocol; payloads must be sanitized before emission.
@@ -297,6 +323,7 @@ impl StreamEvent {
 pub enum ToolProgressPhase {
     Admitted,
     AwaitingApproval,
+    AwaitingUser,
     /// Handed to the authorized dispatcher, not evidence of a started or successful effect.
     Dispatched,
     Yielded,

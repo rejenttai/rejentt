@@ -11,8 +11,8 @@ use uuid::Uuid;
 /// owner can release its session borrow before calling the consumer.
 #[derive(Debug)]
 pub struct LiveTaskHistoryPage {
-    events: Vec<(StreamEvent, TaskHistoryCursor)>,
-    after: TaskHistoryCursor,
+    events: Vec<(Option<StreamEvent>, TaskHistoryCursor)>,
+    base_cursor: TaskHistoryCursor,
     has_more: bool,
 }
 
@@ -56,20 +56,39 @@ pub fn prepare_live_task_history_page(
     let mut events = Vec::with_capacity(page.lifecycle.len() + page.activity.len());
     for event in page.lifecycle {
         position.lifecycle_position = event.sequence();
-        events.push((project_task_lifecycle_event(event), position));
+        events.push((Some(project_task_lifecycle_event(event)), position));
     }
     for event in page.activity {
         position.activity_position = event.sequence();
-        events.push((project_task_activity_event(event), position));
+        events.push((Some(project_task_activity_event(event)), position));
     }
     Ok(LiveTaskHistoryPage {
         events,
-        after,
+        base_cursor: after,
         has_more: page.has_more,
     })
 }
 
 impl LiveTaskHistoryPage {
+    /// Hide question activity from version 1 consumers while acknowledging
+    /// its independent activity position so pagination still advances.
+    pub(crate) fn without_agent_question_records(mut self) -> Self {
+        use crate::task_lifecycle::TaskActivityKind;
+
+        for (event, _) in &mut self.events {
+            if matches!(
+                event,
+                Some(StreamEvent::TaskActivityRecorded {
+                    kind: TaskActivityKind::AgentQuestion,
+                    ..
+                })
+            ) {
+                *event = None;
+            }
+        }
+        self
+    }
+
     /// Deliver lifecycle records before activity records without implying a
     /// total order. Only a successful sink return advances acknowledgement.
     /// On failure, prepare a new page using the returned cursor. A sink that
@@ -88,15 +107,29 @@ impl LiveTaskHistoryPage {
         self,
         mut emit: impl FnMut(StreamEvent) -> Result<(), EmitError<E>>,
     ) -> Result<LiveTaskHistoryProgress, LiveTaskHistoryDeliveryError<E>> {
-        let mut acknowledged = self.after;
+        let mut acknowledged = self.base_cursor;
         for (event, position) in self.events {
-            if let Err(cause) = emit(event) {
-                return Err(LiveTaskHistoryDeliveryError {
-                    acknowledged,
-                    cause,
-                });
+            match event {
+                Some(event) => {
+                    let is_lifecycle = matches!(&event, StreamEvent::TaskLifecycleChanged { .. });
+                    if let Err(cause) = emit(event) {
+                        return Err(LiveTaskHistoryDeliveryError {
+                            acknowledged,
+                            cause,
+                        });
+                    }
+                    if is_lifecycle {
+                        acknowledged.lifecycle_position = position.lifecycle_position;
+                    } else {
+                        acknowledged.activity_position = position.activity_position;
+                    }
+                }
+                None => {
+                    // This is a v1-hidden question activity marker. Advance its
+                    // independent history position only when delivery reaches it.
+                    acknowledged.activity_position = position.activity_position;
+                }
             }
-            acknowledged = position;
         }
         Ok(LiveTaskHistoryProgress {
             acknowledged,

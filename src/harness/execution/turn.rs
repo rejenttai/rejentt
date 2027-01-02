@@ -12,6 +12,15 @@ use crate::task_lifecycle::{
 };
 use uuid::Uuid;
 
+/// Host-owned interaction callback for one provider-requested agent question.
+/// It carries no workspace or permission authority.
+pub type AgentQuestionPrompt<'a> = dyn FnMut(
+        Uuid,
+        Uuid,
+        &crate::contracts::goal_turn::AgentQuestionRequest,
+    ) -> crate::contracts::goal_turn::AgentQuestionResponse
+    + 'a;
+
 #[path = "turn/permission.rs"]
 mod permission;
 pub(crate) use self::permission::{
@@ -359,6 +368,20 @@ fn run_goal_turn_with_extensions_and_approval<D: DecisionSource + ?Sized>(
                     format!("replaced text ({bytes_written} bytes)")
                 }
                 WorkspaceObservation::ExtensionCompleted { result, .. } => result.clone(),
+                WorkspaceObservation::AgentQuestion { response, .. } => match response {
+                    crate::contracts::goal_turn::AgentQuestionResponse::Answered(answer) => {
+                        answer.clone()
+                    }
+                    crate::contracts::goal_turn::AgentQuestionResponse::Dismissed => {
+                        "agent question dismissed".to_owned()
+                    }
+                    crate::contracts::goal_turn::AgentQuestionResponse::Unavailable => {
+                        "agent question unavailable in this host".to_owned()
+                    }
+                    crate::contracts::goal_turn::AgentQuestionResponse::Cancelled => {
+                        "agent question cancelled".to_owned()
+                    }
+                },
                 WorkspaceObservation::FileCreationFailed { .. }
                 | WorkspaceObservation::DirectoryCreationFailed { .. }
                 | WorkspaceObservation::TextReplacementFailed { .. }
@@ -466,6 +489,7 @@ pub fn run_goal_turn_with_budget_and_extensions<D: BoundedDecisionSource + ?Size
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -491,6 +515,7 @@ pub fn run_goal_turn_with_budget_and_approved_extensions<D: BoundedDecisionSourc
         Some(extensions),
         None,
         Some(approval),
+        None,
         None,
     )
 }
@@ -525,6 +550,7 @@ pub fn run_observed_approved_extension_turn<D: BoundedDecisionSource + ?Sized>(
             progress: &mut |item| emit(item.to_event(false)),
             output: None,
         }),
+        None,
     )
 }
 
@@ -532,6 +558,7 @@ pub fn run_observed_approved_extension_turn<D: BoundedDecisionSource + ?Sized>(
 ///
 /// Existing turn APIs remain compatibility wrappers without a permission policy. Policy-aware
 /// callers must provide this gate for every planned, verified, or correction execution path.
+#[cfg(test)]
 pub(crate) fn run_goal_turn_with_budget_and_permission_gate<D: BoundedDecisionSource + ?Sized>(
     session: &mut TaskSession,
     task_id: Uuid,
@@ -540,6 +567,29 @@ pub(crate) fn run_goal_turn_with_budget_and_permission_gate<D: BoundedDecisionSo
     max_actions: usize,
     decision_source: &mut D,
     permission_gate: &mut ActionPermissionGate<'_>,
+) -> Result<GoalTurnResult, GoalTurnError> {
+    run_goal_turn_with_budget_and_question_prompt(
+        session,
+        task_id,
+        turn_id,
+        goal,
+        max_actions,
+        decision_source,
+        permission_gate,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_goal_turn_with_budget_and_question_prompt<D: BoundedDecisionSource + ?Sized>(
+    session: &mut TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    goal: &str,
+    max_actions: usize,
+    decision_source: &mut D,
+    permission_gate: &mut ActionPermissionGate<'_>,
+    question_prompt: Option<&mut AgentQuestionPrompt<'_>>,
 ) -> Result<GoalTurnResult, GoalTurnError> {
     run_goal_turn_with_budget_and_gate(
         session,
@@ -552,6 +602,7 @@ pub(crate) fn run_goal_turn_with_budget_and_permission_gate<D: BoundedDecisionSo
         Some(permission_gate),
         None,
         None,
+        question_prompt,
     )
 }
 
@@ -566,6 +617,7 @@ pub(crate) fn run_observed_permission_turn<'obs, D: BoundedDecisionSource + ?Siz
     max_actions: usize,
     decision_source: &mut D,
     permission_gate: &mut ActionPermissionGate<'_>,
+    question_prompt: Option<&mut AgentQuestionPrompt<'_>>,
     observer: &'obs mut ToolDispatchObserver<'obs>,
     output: Option<&'obs mut observer::ToolOutputTap<'obs>>,
 ) -> Result<GoalTurnResult, GoalTurnError> {
@@ -583,6 +635,7 @@ pub(crate) fn run_observed_permission_turn<'obs, D: BoundedDecisionSource + ?Siz
             progress: observer,
             output,
         }),
+        question_prompt,
     )
 }
 
@@ -608,6 +661,7 @@ pub(crate) fn run_goal_turn_with_budget_and_extensions_and_gate<
         decision_source,
         extensions,
         permission_gate,
+        None,
         None,
         None,
     )

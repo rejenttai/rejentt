@@ -175,7 +175,7 @@ fn task_json_keeps_stdout_parseable_across_checkpoint_and_resume() {
         normalized
     };
     let expected_snapshot = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "sequence": 1,
         "type": "activity_position_updated",
         "task_id": "<task-id>",
@@ -312,7 +312,7 @@ fn task_outcome_events(output: &Output, outcome: &str) -> Vec<serde_json::Value>
     assert!(events.len() >= 2, "{stdout}");
     let (last, positions) = events.split_last().unwrap();
     for (index, item) in events.iter().enumerate() {
-        assert_eq!(item["version"], 1);
+        assert_eq!(item["version"], 2);
         assert_eq!(item["sequence"], index + 1);
         assert_eq!(item["task_id"], last["task_id"]);
     }
@@ -927,14 +927,14 @@ fn task_resume_rejects_unsupported_terminal_and_ambiguous_checkpoints() {
     let running = checkpoint_with_tasks(&workspace, 1, false);
 
     let mut unsupported: serde_json::Value = serde_json::from_slice(&running).unwrap();
-    unsupported["version"] = serde_json::json!(4);
+    unsupported["version"] = serde_json::json!(6);
     let terminal = checkpoint_with_tasks(&workspace, 1, true);
     let ambiguous = checkpoint_with_tasks(&workspace, 2, false);
     let cases = [
         (
             "unsupported.json",
             serde_json::to_vec(&unsupported).unwrap(),
-            "unsupported TaskSession checkpoint version 4",
+            "unsupported TaskSession checkpoint version 6",
         ),
         (
             "terminal.json",

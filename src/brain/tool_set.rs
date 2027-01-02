@@ -76,6 +76,7 @@ impl AdvertisedToolNames {
         let names = crate::tools::registry::workspace_operations()
             .iter()
             .map(|operation| operation.name().to_owned())
+            .chain(std::iter::once("ask_user".to_owned()))
             .chain(std::iter::once("complete_task".to_owned()));
         Self(names.collect())
     }

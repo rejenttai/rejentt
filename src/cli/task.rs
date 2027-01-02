@@ -108,6 +108,7 @@ where
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
+            question_prompt: None,
             pinned_session: None,
             retained_chat: None,
             pinned_setup_source: None,
@@ -179,7 +180,7 @@ pub(super) fn answer_chars(result: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-struct TaskHost<'a, 'approval> {
+struct TaskHost<'a, 'approval, 'question> {
     use_config: bool,
     #[cfg(test)]
     private_lifetime_directory: Option<&'a std::path::Path>,
@@ -189,6 +190,8 @@ struct TaskHost<'a, 'approval> {
     reasoning: Option<bool>,
     workspace_build_prompt:
         Option<&'approval mut crate::harness::execution::PermissionPrompt<'approval>>,
+    question_prompt:
+        Option<&'question mut crate::harness::execution::AgentQuestionPrompt<'question>>,
     pinned_session: Option<TaskSession>,
     retained_chat: Option<RetainedChat<'a>>,
     pinned_setup_source: Option<ModelDecisionSource>,
@@ -220,6 +223,7 @@ pub(super) fn run_pinned_setup_probe(
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
+            question_prompt: None,
             pinned_session: None,
             retained_chat: None,
             pinned_setup_source: Some(source),
@@ -255,6 +259,7 @@ pub(super) fn run_pinned_local_task(
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
+            question_prompt: None,
             pinned_session: Some(session),
             retained_chat: None,
             pinned_setup_source: None,
@@ -301,6 +306,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
             #[cfg(feature = "interactive-host")]
             reasoning: options.reasoning,
             workspace_build_prompt: options.workspace_build_prompt,
+            question_prompt: None,
             pinned_session: Some(session),
             retained_chat: None,
             pinned_setup_source: options.profile_source,
@@ -314,7 +320,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
+pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval, 'question>(
     arguments: &[OsString],
     output: &mut dyn Write,
     retained: RetainedChat<'a>,
@@ -323,6 +329,9 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     workspace_reads_only: bool,
     workspace_build_prompt: Option<
         &'approval mut crate::harness::execution::PermissionPrompt<'approval>,
+    >,
+    question_prompt: Option<
+        &'question mut crate::harness::execution::AgentQuestionPrompt<'question>,
     >,
     profile_source: Option<ModelDecisionSource>,
     reasoning: Option<bool>,
@@ -343,6 +352,7 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
             workspace_reads_only,
             pinned_session: None,
             workspace_build_prompt,
+            question_prompt,
             #[cfg(feature = "interactive-host")]
             reasoning,
             auto_workspace_build: false,

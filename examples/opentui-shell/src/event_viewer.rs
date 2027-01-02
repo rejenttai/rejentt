@@ -111,7 +111,7 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
     let (heading, status, content) = source.presentation();
     let title = Text::new(&app, heading).height(1).shrink(0.0);
     let status_line = Text::new(&app, "").height(1).shrink(0.0).truncate(true);
-    let text = Text::new(&app, content).wrap(WrapMode::Word);
+    let text = Text::new(&app, styled_diff_text(content)).wrap(WrapMode::Word);
     let view = ScrollBox::new(&app)
         .axes(false, true)
         .sticky(live)
@@ -127,7 +127,7 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
         .child(&status_line)
         .child(&view)
         .child(&footer);
-    set_status(&status_line, status, 80);
+    set_status(&status_line, status, app.size().0);
 
     let state = Rc::new(RefCell::new(source));
     let folded = Rc::new(Cell::new(false));
@@ -160,7 +160,7 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
                     );
                 }
             } else if page.borrow_mut().take().is_some() {
-                body.set_text(source.text(fold.get()));
+                body.set_text(styled_diff_text(&source.text(fold.get())));
                 heading.set_text(source.presentation().0);
             }
         });
@@ -182,9 +182,9 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
             let toggled = !key_folded.get();
             key_folded.set(toggled);
             if let Some((plain, collapsed)) = key_pinned.borrow().as_ref() {
-                key_text.set_text(if toggled { collapsed } else { plain });
+                key_text.set_text(styled_diff_text(if toggled { collapsed } else { plain }));
             } else {
-                key_text.set_text(key_state.borrow().text(toggled));
+                key_text.set_text(styled_diff_text(&key_state.borrow().text(toggled)));
             }
         } else if key.matches("up") {
             scroll.scroll_by(0.0, -1.0);
@@ -201,14 +201,14 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
             // bottom on screen; End must resume even without a scroll event.
             if key_pinned.borrow_mut().take().is_some() {
                 let state = key_state.borrow();
-                key_text.set_text(state.text(key_folded.get()));
+                key_text.set_text(styled_diff_text(&state.text(key_folded.get())));
                 key_heading.set_text(state.presentation().0);
             }
             scroll.scroll_to_bottom();
         }
     });
 
-    let width = Rc::new(Cell::new(80_u16));
+    let width = Rc::new(Cell::new(app.size().0));
     let resized = width.clone();
     let resize_state = state.clone();
     let resize_status = status_line.clone();
@@ -253,7 +253,10 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
                             if old_body != events.text_revision()
                                 || (folded.get() && old_finished != events.reply_finished())
                             {
-                                text.set_text(Source::format_live(events, folded.get()));
+                                text.set_text(styled_diff_text(&Source::format_live(
+                                    events,
+                                    folded.get(),
+                                )));
                             }
                             if old_heading != heading {
                                 title.set_text(heading);
@@ -316,10 +319,42 @@ where
     )));
 }
 
+fn styled_diff_text(text: &str) -> Vec<Span<'static>> {
+    let mut in_diff = false;
+    let mut spans = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let marker = content.trim_start();
+        if marker.starts_with("~~~diff") || marker.starts_with("```diff") {
+            in_diff = true;
+        }
+        let color = if in_diff && content.starts_with('+') && !content.starts_with("+++") {
+            Some(Color::GREEN)
+        } else if in_diff && content.starts_with('-') && !content.starts_with("---") {
+            Some(Color::RED)
+        } else {
+            None
+        };
+        if let Some(color) = color {
+            spans.push(Span::styled(line.to_owned(), Style::new().fg(color)));
+        } else {
+            spans.push(Span::raw(line.to_owned()));
+        }
+        if in_diff
+            && (marker.starts_with("~~~") || marker.starts_with("```"))
+            && !marker.starts_with("~~~diff")
+            && !marker.starts_with("```diff")
+        {
+            in_diff = false;
+        }
+    }
+    spans
+}
+
 fn set_status(widget: &Text, status: EventStatus, width: u16) {
     let (label, usage) = status.label_and_usage(width);
     let line = match usage {
-        Some(usage) => format!("{label} · {usage}"),
+        Some(usage) => format!("{label}{usage}"),
         None => label.to_owned(),
     };
     widget.set_text(line);

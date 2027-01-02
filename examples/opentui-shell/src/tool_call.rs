@@ -84,6 +84,7 @@ impl ToolCall {
             TaskActivityKind::DirectoryListed => ("Directory listed", Outcome::Complete),
             TaskActivityKind::TextSearched => ("Text search", Outcome::Complete),
             TaskActivityKind::TreeTextSearched => ("Workspace search", Outcome::Complete),
+            TaskActivityKind::AgentQuestion => ("Agent question", Outcome::Complete),
             TaskActivityKind::ActionFailed => ("Workspace action", Outcome::Failed),
             TaskActivityKind::BudgetExhausted => ("Action budget", Outcome::Notice),
             TaskActivityKind::Completed
@@ -200,6 +201,11 @@ impl ToolCall {
                 "Workspace search",
                 Outcome::Complete,
                 format!("{location_count} matching locations"),
+            ),
+            TurnActivitySummary::AgentQuestion => (
+                "Agent question",
+                Outcome::Complete,
+                "Owner response state recorded".into(),
             ),
             TurnActivitySummary::BudgetExhausted { actions } => (
                 "Action budget",

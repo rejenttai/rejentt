@@ -5,6 +5,7 @@ use super::{
     ActionPermissionGate, BoundedDecisionSource, GoalTurnError, GoalTurnResult, GoalTurnStopReason,
     TaskSession, TurnActivitySummary, TurnCompletionData, TurnExtensions, TurnOutcome, Uuid,
 };
+use crate::contracts::goal_turn::{AgentQuestionResponse, WorkspaceObservation};
 use crate::task_lifecycle::CorrelatedTurnActivity;
 
 fn append_action_activity(
@@ -33,6 +34,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
     mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     mut extension_approval: Option<&mut ExtensionApprovalGate<'_>>,
     mut observer: Option<&mut super::observer::TurnObservers<'_>>,
+    mut question_prompt: Option<&mut super::AgentQuestionPrompt<'_>>,
 ) -> Result<GoalTurnResult, GoalTurnError> {
     session
         .validate_running_turn(task_id, turn_id)
@@ -202,19 +204,44 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
             }
         };
         observe(Phase::Admitted, None);
-        let execution = execute_with_extensions(
-            session,
-            task_id,
-            turn_id,
-            &action,
-            extensions,
-            expected_revision.as_deref(),
-            permission_gate.as_deref_mut(),
-            extension_approval.as_deref_mut(),
-            observed_tool,
-            &mut |phase| observe(phase, None),
-            observe_output.then_some(&mut output_tap),
-        );
+        let execution = if let WorkspaceAction::AskUser { request } = &action {
+            if session.task_cancellation_requested(task_id) {
+                Ok(ActionExecution::Cancel)
+            } else {
+                let response = if let Some(prompt) = question_prompt.as_deref_mut() {
+                    observe(Phase::AwaitingUser, None);
+                    prompt(task_id, turn_id, request)
+                } else {
+                    AgentQuestionResponse::Unavailable
+                };
+                if response == AgentQuestionResponse::Cancelled
+                    || session.task_cancellation_requested(task_id)
+                {
+                    Ok(ActionExecution::Cancel)
+                } else {
+                    Ok(ActionExecution::Observation(
+                        WorkspaceObservation::AgentQuestion {
+                            request: request.clone(),
+                            response,
+                        },
+                    ))
+                }
+            }
+        } else {
+            execute_with_extensions(
+                session,
+                task_id,
+                turn_id,
+                &action,
+                extensions,
+                expected_revision.as_deref(),
+                permission_gate.as_deref_mut(),
+                extension_approval.as_deref_mut(),
+                observed_tool,
+                &mut |phase| observe(phase, None),
+                observe_output.then_some(&mut output_tap),
+            )
+        };
         match &execution {
             Ok(ActionExecution::Observation(obs)) => {
                 observe(super::observer::observation_phase(obs), Some(obs))

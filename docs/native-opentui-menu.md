@@ -11,6 +11,10 @@ OpenCode service entries are excluded from the presentation.
 The shared command palette, composer-anchored slash completion, searchable
 grouped provider/model lists, nested settings, and native layout and selection
 tests belong to the native menu. Unsupported follow-up modes remain disabled.
+Modal surfaces share `DialogHost` for stacking, backdrop dismissal, resize and
+focus restoration; the existing Browser remains shared by the palette and
+composer-anchored suggestions. See the [native UI component system](native-ui-component-system.md)
+for the pinned OpenCode source and Rejentt interaction ownership.
 
 The provider integration extends this baseline with shared catalog-linked
 profile setup, full destination review, and exact host-issued connection

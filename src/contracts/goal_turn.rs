@@ -185,6 +185,8 @@ pub enum WorkspaceAction {
     },
     /// Apply one bounded, exact-context unified diff to an existing UTF-8 workspace file.
     ApplyPatch { path: PathBuf, patch: String },
+    /// Ask the task owner for one answer. This is an interaction request, not a workspace effect.
+    AskUser { request: AgentQuestionRequest },
     /// Finish the turn with an explicit result.
     Complete { result: String },
     /// Finish this turn and let the same task continue in a new turn.
@@ -199,6 +201,32 @@ pub enum WorkspaceAction {
     /// An unsupported action, returned as a clear failed observation.
     Unsupported { action: String },
 }
+
+/// A bounded question presented by an interactive task owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentQuestionRequest {
+    /// User-facing prompt supplied by the provider.
+    pub question: String,
+    /// Optional provider-supplied answer suggestions. They do not restrict free-form answers.
+    pub options: Vec<String>,
+}
+
+/// The explicit result of an agent question interaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AgentQuestionResponse {
+    /// The user supplied a text answer.
+    Answered(String),
+    /// The user dismissed the question without answering.
+    Dismissed,
+    /// This host has no interactive question surface.
+    Unavailable,
+    /// The owning task was cancelled while the question was pending.
+    Cancelled,
+}
+
+pub const MAX_AGENT_QUESTION_BYTES: usize = 4_096;
+pub const MAX_AGENT_QUESTION_OPTIONS: usize = 8;
+pub const MAX_AGENT_QUESTION_OPTION_BYTES: usize = 256;
 
 impl WorkspaceAction {
     /// Returns the stable decision-failure code when this is a classified Brain failure.
@@ -237,6 +265,7 @@ pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
         WorkspaceAction::CreateFile { .. } => "create_file",
         WorkspaceAction::ReplaceText { .. } => "replace_text",
         WorkspaceAction::ApplyPatch { .. } => "apply_patch",
+        WorkspaceAction::AskUser { .. } => "ask_user",
         WorkspaceAction::Complete { .. } => "complete_task",
         WorkspaceAction::Continue => "continue",
         WorkspaceAction::Cancel => "cancel",
@@ -324,6 +353,11 @@ pub enum WorkspaceObservation {
     },
     /// A host-owned extension completed and returned a bounded, host-supplied result.
     ExtensionCompleted { name: String, result: String },
+    /// The owner answered, dismissed, or could not present an agent question.
+    AgentQuestion {
+        request: AgentQuestionRequest,
+        response: AgentQuestionResponse,
+    },
 }
 
 /// Why a task-owned turn stopped running its action loop.
@@ -738,6 +772,7 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
             action: TurnActivityAction::SearchTreeText,
         },
         WorkspaceObservation::ExtensionCompleted { .. } => TurnActivitySummary::Completed,
+        WorkspaceObservation::AgentQuestion { .. } => TurnActivitySummary::AgentQuestion,
         WorkspaceObservation::ActionFailed { action, .. } => {
             let action = match action {
                 WorkspaceAction::GitStatus => TurnActivityAction::GitStatus,
@@ -757,6 +792,7 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
                 WorkspaceAction::CreateFile { .. } => TurnActivityAction::CreateFile,
                 WorkspaceAction::ReplaceText { .. } => TurnActivityAction::ReplaceText,
                 WorkspaceAction::ApplyPatch { .. } => TurnActivityAction::ReplaceText,
+                WorkspaceAction::AskUser { .. } => TurnActivityAction::Unsupported,
                 WorkspaceAction::SearchText { .. } => TurnActivityAction::SearchText,
                 WorkspaceAction::SearchTreeText { .. } => TurnActivityAction::SearchTreeText,
                 WorkspaceAction::Complete { .. }
@@ -809,6 +845,7 @@ pub(crate) fn summarize_observation_activity(
         WorkspaceObservation::ExtensionCompleted { .. } => {
             activity.push(TurnActivitySummary::ExtensionCompleted);
         }
+        WorkspaceObservation::AgentQuestion { .. } => {}
         _ => {}
     }
     activity

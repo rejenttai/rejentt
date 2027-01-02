@@ -52,7 +52,7 @@ pub use replay::{
 };
 pub use sink::{write_activity_positions, JsonlSink, TextSink};
 pub(crate) use tool_detail::ToolOutputPreview;
-pub use tool_detail::{ToolDetailField, ToolPresentationDetail};
+pub use tool_detail::{AgentQuestionStatus, ToolDetailField, ToolPresentationDetail};
 
 #[cfg(test)]
 mod tests;

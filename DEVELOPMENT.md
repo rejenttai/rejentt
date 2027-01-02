@@ -223,8 +223,8 @@ file operation on an exact path; failed file evidence takes precedence over
 success, and directory operations do not count. The checks do not validate
 file contents. Task control remains with the caller through `complete`,
 `continue`, or `cancel`. The CLI's
-`--max-actions` counts Harness workspace and task-control actions, not Ollama
-requests. A correction is eligible only after a normally completed turn with
+`--max-actions` counts Harness workspace, owner-interaction, and task-control
+actions, not Ollama requests. A correction is eligible only after a normally completed turn with
 failed or unknown checks and at least five Harness action slots remaining. A
 confirmed offline test failure requires at least six slots so the correction
 can rerun tests after its edits. These CLI thresholds reserve the reflection
@@ -312,8 +312,8 @@ workspace operation and task control. The failed or unknown result is supplied
 to `OllamaDecisionSource::create_completion_correction_plan` as bounded,
 untrusted advisory context. Harness runs that one returned plan through
 TaskSession and the existing Tools registry with only the original action-budget
-slots remaining. Harness action totals include workspace and task-control
-actions; Ollama model requests are outside that count, while each plan is
+slots remaining. Harness action totals include workspace, owner-interaction,
+and task-control actions; Ollama model requests are outside that count, while each plan is
 individually bounded by the slots passed to it. The same `OllamaDecisionSource`
 carries its existing decision counter across the initial turn, reflection,
 plan, and correction turn. Harness then invokes the independent check callback again.

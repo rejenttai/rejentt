@@ -186,6 +186,7 @@ fn label(phase: Phase) -> (&'static str, Outcome) {
     match phase {
         Phase::Admitted => ("admitted", Outcome::Notice),
         Phase::AwaitingApproval => ("awaiting approval", Outcome::Notice),
+        Phase::AwaitingUser => ("awaiting your answer", Outcome::Notice),
         Phase::Dispatched => ("dispatched", Outcome::Notice),
         Phase::Yielded => ("yielded", Outcome::Notice),
         Phase::Completed => ("completed", Outcome::Complete),
@@ -199,6 +200,7 @@ fn rank(phase: Phase) -> u8 {
     match phase {
         Phase::Admitted => 0,
         Phase::AwaitingApproval => 1,
+        Phase::AwaitingUser => 1,
         Phase::Dispatched => 2,
         Phase::Yielded => 3,
         _ => 4,

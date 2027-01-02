@@ -155,7 +155,7 @@ pub(super) fn write_task_help(output: &mut dyn Write) -> io::Result<()> {
             "After a plan, enter complete, continue, or cancel to control the task.\n",
             "A turn with failed or unknown file checks, or a confirmed complete offline test failure, may get one correction per invocation\n",
             "when at least five Harness action slots remain (six for a confirmed test failure). Continue or cancel do not trigger correction.\n",
-            "--max-actions counts Harness workspace and task-control actions, not Ollama requests.\n",
+            "--max-actions counts Harness workspace, owner-interaction, and task-control actions, not Ollama requests.\n",
             "Denied or failed operations, cancellation, and exhausted turns do not trigger correction.\n",
             "With --checkpoint-out, continue after the initial turn defers correction. A correction already run uses this invocation's allowance.\n",
             "Resume with --verified and repeat\n",

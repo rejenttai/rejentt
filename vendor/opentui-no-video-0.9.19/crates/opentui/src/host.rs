@@ -384,8 +384,8 @@ impl Host {
             ["TMUX", "STY", "ZELLIJ"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
         let size = fit(term::size()?, options.context.render_cells_max);
         fit_renderer(&session, size, &options)?;
-        let terminal = Terminal::open()?;
         let signals = Signals::install()?;
+        let terminal = Terminal::open()?;
         let restore =
             Rc::new(Restore { session: session.clone(), terminal: RefCell::new(terminal), done: Cell::new(false) });
         install_panic_hook();

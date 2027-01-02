@@ -72,6 +72,21 @@ fn observation_size(observation: &WorkspaceObservation) -> usize {
         WorkspaceObservation::ExtensionCompleted { name, result } => {
             name.len().saturating_add(result.len())
         }
+        WorkspaceObservation::AgentQuestion { request, response } => request
+            .question
+            .len()
+            .saturating_add(
+                request
+                    .options
+                    .iter()
+                    .fold(0_usize, |total, option| total.saturating_add(option.len())),
+            )
+            .saturating_add(match response {
+                crate::contracts::goal_turn::AgentQuestionResponse::Answered(answer) => {
+                    answer.len()
+                }
+                _ => 0,
+            }),
     }
 }
 
@@ -196,6 +211,28 @@ fn observation_value(observation: &WorkspaceObservation) -> Value {
             "name":name,
             "result":result
         }),
+        WorkspaceObservation::AgentQuestion { request, response } => {
+            let response = match response {
+                crate::contracts::goal_turn::AgentQuestionResponse::Answered(answer) => {
+                    json!({"status":"answered", "answer":answer})
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Dismissed => {
+                    json!({"status":"dismissed"})
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Unavailable => {
+                    json!({"status":"unavailable"})
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Cancelled => {
+                    json!({"status":"cancelled"})
+                }
+            };
+            json!({
+                "type":"agent_question",
+                "question":request.question,
+                "options":request.options,
+                "response":response
+            })
+        }
     }
 }
 
@@ -240,7 +277,8 @@ impl crate::contracts::model_context::ModelObservation for WorkspaceObservation 
             | WorkspaceObservation::PatchFailed { .. }
             | WorkspaceObservation::TextSearchFailed { .. }
             | WorkspaceObservation::TreeTextSearchFailed { .. }
-            | WorkspaceObservation::ActionFailed { .. } => 0,
+            | WorkspaceObservation::ActionFailed { .. }
+            | WorkspaceObservation::AgentQuestion { .. } => 0,
         }
     }
 

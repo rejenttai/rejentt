@@ -92,10 +92,11 @@ qualify their tested Linux host and revision; compilation, a skipped test, or
 an unavailable setup is not a pass. Git output is parsed from
 NUL-delimited porcelain v2 records before it is returned as JSON. Failed or
 incomplete runs discard raw output and return a typed non-success result, as do
-paths that cannot be represented exactly as UTF-8. A version 3 checkpoint
-containing the new failed `git_status` activity is not readable by older binaries
-that do not know that action. Keep an earlier compatible checkpoint if rollback
-is needed.
+paths that cannot be represented exactly as UTF-8. Version 3 checkpoints may
+contain the `git_status` activity and are not readable by older binaries that
+only support earlier schemas. Version 4 adds `agent_question` activity and is
+not readable by binaries that only support checkpoint version 3. Keep an
+earlier compatible checkpoint if rollback is needed.
 
 Sandbox leases and recovery belong to the effective Linux user and its runtime
 state, not to the binary's install directory. First-time sandbox use requires

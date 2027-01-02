@@ -8,6 +8,7 @@ use history::{ActiveArchive, ArchiveScroll, HistoryWindow};
 use live_rows::LiveRows;
 
 use crate::motion::title::{TitleMode, TitleStatus};
+use crate::ui::DialogResult;
 use crate::{
     home_screen::{HomeScreen, RecentSession},
     provider_menu::{
@@ -17,11 +18,12 @@ use crate::{
     Shell,
 };
 use opentui::prelude::*;
+use rejentt::agent_loop::{AgentQuestionRequest, AgentQuestionResponse};
 use rejentt::cli::{
-    run_retained_tui_streaming_message_events, session_model_default, tui_full_access_supported,
-    tui_reasoning_options, ChatProcessCleanupPending, ChatSession, LocalReadCancellation,
-    LocalReadWorkspace, TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState,
-    TuiWorkModeState, TuiWorkspacePermission,
+    run_retained_tui_streaming_message_events_with_question, session_model_default,
+    tui_full_access_supported, tui_reasoning_options, ChatProcessCleanupPending, ChatSession,
+    LocalReadCancellation, LocalReadWorkspace, TuiAgentQuestionPrompt, TuiFullAccessSession,
+    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState, TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -103,6 +105,12 @@ enum Update {
         preview: String,
         expires_at: Instant,
         response: SyncSender<bool>,
+    },
+    Question {
+        task_id: String,
+        turn_id: String,
+        request: AgentQuestionRequest,
+        response: SyncSender<AgentQuestionResponse>,
     },
 }
 
@@ -704,6 +712,7 @@ pub(crate) struct Chat {
     reasoning_pending: Option<ReasoningPending>,
     weak_self: Weak<RefCell<Self>>,
     approval: Option<(Instant, SyncSender<bool>)>,
+    question: Option<SyncSender<AgentQuestionResponse>>,
     full_access_session: TuiFullAccessSession,
     running: Option<Running>,
     timer: Option<TimerId>,
@@ -781,6 +790,7 @@ impl Chat {
             reasoning_pending: None,
             weak_self: Weak::new(),
             approval: None,
+            question: None,
             full_access_session: TuiFullAccessSession::default(),
             running: None,
             timer: None,
@@ -803,27 +813,33 @@ impl Chat {
             chat.refresh_access_display();
         }
         let weak = Rc::downgrade(&state);
-        state.borrow().menu.on_activate(move |app| {
+        state.borrow().menu.on_result(move |app, result| {
             if let Some(state) = weak.upgrade() {
                 let mut chat = state.borrow_mut();
-                if chat.menu.is_open() {
-                    chat.activate_menu(app);
+                if !chat.menu.is_open() {
+                    return;
                 }
-            }
-        });
-        let weak = Rc::downgrade(&state);
-        state.borrow().menu.on_dismiss(move |app| {
-            if let Some(state) = weak.upgrade() {
-                let mut chat = state.borrow_mut();
-                if chat.menu.is_open() {
-                    chat.close_menu(app);
+                if chat.menu.question_is_open() {
+                    let response = match result {
+                        DialogResult::Submitted(answer) => chat.menu.question_answer(&answer),
+                        DialogResult::ActivateSelection => chat.menu.question_answer(""),
+                        DialogResult::Cancelled | DialogResult::Dismissed => {
+                            Some(AgentQuestionResponse::Dismissed)
+                        }
+                        DialogResult::Acknowledged => None,
+                    };
+                    if let Some(response) = response {
+                        chat.complete_question(app, response);
+                    }
+                    return;
                 }
-            }
-        });
-        let weak = Rc::downgrade(&state);
-        state.borrow().menu.on_escape(move |app| {
-            if let Some(state) = weak.upgrade() {
-                state.borrow_mut().back_or_close_menu(app);
+                match result {
+                    DialogResult::ActivateSelection
+                    | DialogResult::Submitted(_)
+                    | DialogResult::Acknowledged => chat.activate_menu(app),
+                    DialogResult::Cancelled => chat.back_or_close_menu(app),
+                    DialogResult::Dismissed => chat.close_menu(app),
+                }
             }
         });
         let weak = Rc::downgrade(&state);
@@ -933,19 +949,29 @@ impl Chat {
         app.on_key_capture(move |cx, key| {
             if keys.borrow().menu.is_open() {
                 let mut chat = keys.borrow_mut();
+                if chat.menu.question_is_open() {
+                    if key.matches("ctrl+c") {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.cancel(cx.app());
+                    } else if key.matches("up") || key.matches("down") {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.menu
+                            .move_question_option(cx.app(), key.matches("down"));
+                    } else if key.matches("pageup") || key.matches("pagedown") {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.menu.scroll_question_page(key.matches("pagedown"));
+                    }
+                    return;
+                }
                 if key.matches("ctrl+c") {
                     cx.prevent_default();
                     cx.stop_propagation();
                     if !chat.menu.clear_filter_or_input(cx.app()) {
                         chat.back_or_close_menu(cx.app());
                     }
-                } else if key.matches("esc") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
-                    chat.back_or_close_menu(cx.app());
-                } else if key.matches("tab") || key.matches("shift+tab") || key.matches("backtab") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
                 } else if key.matches("up") || key.matches("down") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -963,10 +989,10 @@ impl Chat {
                 {
                     cx.prevent_default();
                     cx.stop_propagation();
-                } else if key.matches("enter") {
+                } else if key.matches("enter") && !chat.menu.input_has_focus() {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.activate_menu(cx.app());
+                    chat.menu.acknowledge(cx.app());
                 }
                 return;
             }
@@ -1238,8 +1264,18 @@ impl Chat {
         }
     }
 
+    fn complete_question(&mut self, app: &App, response: AgentQuestionResponse) {
+        if let Some(sender) = self.question.take() {
+            let _ = sender.try_send(response);
+        }
+        self.menu.close_question(app);
+    }
+
     fn close_menu(&mut self, app: &App) {
         // Dismissal alone must not erase a completed or failed task status.
+        if self.question.is_some() {
+            self.complete_question(app, AgentQuestionResponse::Dismissed);
+        }
         self.menu.close(app);
         if let Some((_, response)) = self.approval.take() {
             let _ = response.try_send(false);
@@ -1921,11 +1957,40 @@ impl Chat {
                             }
                         }
                     };
+                let ask_user: &mut TuiAgentQuestionPrompt<'_> = &mut |task_id, turn_id, request| {
+                    if worker_control.requested() {
+                        return AgentQuestionResponse::Cancelled;
+                    }
+                    let (response, reply) = mpsc::sync_channel(1);
+                    if tx
+                        .send(Update::Question {
+                            task_id: task_id.to_string(),
+                            turn_id: turn_id.to_string(),
+                            request: request.clone(),
+                            response,
+                        })
+                        .is_err()
+                    {
+                        return AgentQuestionResponse::Cancelled;
+                    }
+                    loop {
+                        if worker_control.requested() {
+                            return AgentQuestionResponse::Cancelled;
+                        }
+                        match reply.recv_timeout(TICK) {
+                            Ok(answer) => return answer,
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => {
+                                return AgentQuestionResponse::Cancelled
+                            }
+                        }
+                    }
+                };
                 let result = worker_thread_chat
                     .lock()
                     .map_err(|_| io::Error::other("chat session lock unavailable"))
                     .and_then(|mut session| {
-                        run_retained_tui_streaming_message_events(
+                        run_retained_tui_streaming_message_events_with_question(
                             &worker_workspace,
                             &mut session,
                             &worker_route,
@@ -1934,6 +1999,7 @@ impl Chat {
                             reasoning,
                             &worker_control,
                             Some(approve),
+                            Some(ask_user),
                             confirmation,
                             &mut |event| {
                                 tx.send(Update::event(event, Instant::now()))
@@ -2001,24 +2067,30 @@ impl Chat {
     fn cancel(&mut self, app: &App) {
         self.host.follow_ups.hold();
         self.refresh_follow_up(app);
-        if let Some(running) = &self.running {
+        let before_start = if let Some(running) = &self.running {
             if running.projection.terminal.is_some() || running.pending_finish.is_some() {
                 return;
             }
             running.cancellation.request();
-            self.shell.status.start(app);
-            self.shell.status.update(app, "Cancelling", false);
-            let prefix = if running.started.is_none() {
-                "Cancellation requested… · "
-            } else {
-                ""
-            };
-            self.shell.status.notice(
-                app,
-                crate::RejenttDark::shortcut(prefix, "Ctrl+C", " to exit"),
-            );
-            self.shell.resize(app.size().0, app.size().1);
+            running.started.is_none()
+        } else {
+            return;
+        };
+        if self.question.is_some() {
+            self.complete_question(app, AgentQuestionResponse::Cancelled);
         }
+        self.shell.status.start(app);
+        self.shell.status.update(app, "Cancelling", false);
+        let prefix = if before_start {
+            "Cancellation requested… · "
+        } else {
+            ""
+        };
+        self.shell.status.notice(
+            app,
+            crate::RejenttDark::shortcut(prefix, "Ctrl+C", " to exit"),
+        );
+        self.shell.resize(app.size().0, app.size().1);
     }
 
     fn drain(&mut self, app: &App) {
@@ -2046,7 +2118,7 @@ impl Chat {
             }
             match running.rx.try_recv() {
                 Ok(Update::Event(envelope, received_at)) => {
-                    if envelope.version != 1
+                    if !matches!(envelope.version, 1 | 2)
                         || envelope.sequence <= running.projection.last_sequence
                     {
                         continue;
@@ -2315,6 +2387,29 @@ impl Chat {
                         let _ = response.try_send(false);
                     }
                 }
+                Ok(Update::Question {
+                    task_id,
+                    turn_id,
+                    request,
+                    response,
+                }) => {
+                    let valid = running.projection.task.as_ref() == Some(&task_id)
+                        && running.projection.turn.as_ref() == Some(&turn_id)
+                        && !running.cancellation.requested()
+                        && self.question.is_none()
+                        && self.approval.is_none();
+                    if valid && self.menu.open_question(app, &request) {
+                        self.slash.close(app);
+                        self.question = Some(response);
+                    } else {
+                        let result = if running.cancellation.requested() {
+                            AgentQuestionResponse::Cancelled
+                        } else {
+                            AgentQuestionResponse::Unavailable
+                        };
+                        let _ = response.try_send(result);
+                    }
+                }
                 Ok(Update::Finished(result)) => {
                     // Keep an already accepted burst on the same native
                     // pacing path instead of jumping immediately to the final
@@ -2365,6 +2460,9 @@ impl Chat {
     }
 
     fn finish(&mut self, app: &App, result: Option<io::Result<TuiTurnResult>>) {
+        if self.question.is_some() {
+            self.complete_question(app, AgentQuestionResponse::Cancelled);
+        }
         if self.approval.is_some() {
             self.close_menu(app);
         }
@@ -3462,6 +3560,85 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn terminal_bytes_after_dialog_escape_keep_composer_caret_at_grapheme_end() {
+        let (app, chat) = test_chat(24);
+        app.type_text("draft");
+        app.press("ctrl+p");
+        app.type_text("no-such-command-zq");
+        app.press("enter");
+        app.type_text("x");
+        app.press("esc");
+        assert!(!chat.borrow().menu.is_open());
+        assert!(chat.borrow().shell.draft.is_focused());
+
+        app.feed(b"Y");
+        app.feed("ก".as_bytes());
+        app.feed("้".as_bytes());
+        assert_eq!(chat.borrow().shell.draft.text(), "draftYก้");
+        assert_eq!(chat.borrow().shell.draft.cursor_offset(), 7);
+        app.feed(b"\x7f");
+
+        let chat = chat.borrow();
+        assert_eq!(chat.shell.draft.text(), "draftY");
+        assert_eq!(chat.shell.draft.cursor_offset(), 6);
+        assert!(app.render().text().contains("draftY"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn agent_question_stacks_over_an_open_menu_and_restores_it_after_answer() {
+        let (app, chat) = test_chat(24);
+        let _cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        let (updates, receiver) = mpsc::sync_channel(4);
+        {
+            let mut chat = chat.borrow_mut();
+            let running = chat.running.as_mut().unwrap();
+            running.rx = receiver;
+            running.projection.task = Some("task".into());
+            running.projection.turn = Some("turn".into());
+            chat.shell.draft.set_text("keep this draft");
+            chat.menu.open_commands(
+                &app,
+                FollowUpBehavior::default(),
+                FollowUpCapabilities::default(),
+                false,
+            );
+        }
+        app.render();
+        assert!(chat.borrow().menu.input_has_focus());
+
+        let (response, answer) = mpsc::sync_channel(1);
+        updates
+            .send(Update::Question {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                request: AgentQuestionRequest {
+                    question: "Which label?".into(),
+                    options: vec!["Short name".into(), "Detailed name".into()],
+                },
+                response,
+            })
+            .unwrap();
+        chat.borrow_mut().drain(&app);
+        app.render();
+
+        assert!(chat.borrow().menu.question_is_open());
+        assert!(chat.borrow().menu.question_input_has_focus());
+        app.type_text("A custom label");
+        app.press("enter");
+
+        assert_eq!(
+            answer.recv().unwrap(),
+            AgentQuestionResponse::Answered("A custom label".into())
+        );
+        assert!(!chat.borrow().menu.question_is_open());
+        assert!(chat.borrow().menu.is_open());
+        assert!(chat.borrow().menu.input_has_focus());
+        assert_eq!(chat.borrow().shell.draft.text(), "keep this draft");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn busy_inline_slash_escape_only_dismisses_until_the_composer() {
         let (app, chat) = test_chat(24);
         let cancellation = idle_worker(&app, &mut chat.borrow_mut());
@@ -3481,11 +3658,43 @@ mod tests {
     fn busy_modal_ctrl_c_clears_search_then_closes_without_cancelling() {
         let (app, chat) = test_chat(24);
         let cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        let (events_tx, events_rx) = mpsc::sync_channel(8);
+        chat.borrow_mut().running.as_mut().unwrap().rx = events_rx;
         app.type_text("retained draft");
         app.press("ctrl+p");
         app.type_text("xxxx");
+        events_tx
+            .send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence: 1,
+                    event: StreamEvent::TurnStarted {
+                        task_id: "task".into(),
+                        turn_id: "turn".into(),
+                    },
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        events_tx
+            .send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence: 2,
+                    event: StreamEvent::TaskPhaseChanged {
+                        task_id: "task".into(),
+                        turn_id: "turn".into(),
+                        decision: 1,
+                        phase: TaskPhase::ContextCompacted,
+                    },
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        chat.borrow_mut().drain(&app);
         app.render();
         assert!(app.text().contains("xxxx"));
+        assert!(app.text().contains("Observation context compacted"));
         app.press("ctrl+c");
         app.render();
         assert!(chat.borrow().menu.is_open());

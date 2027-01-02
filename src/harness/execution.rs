@@ -40,6 +40,9 @@ pub(crate) use self::planned::{
     run_goal_turn_with_impact_checked_completion_correction_and_permission_gate,
     run_goal_turn_with_impact_checked_plan_and_permission_gate,
 };
+#[cfg(test)]
+pub(crate) use self::turn::run_goal_turn_with_budget_and_permission_gate;
+pub use self::turn::AgentQuestionPrompt;
 pub use self::turn::{run_goal_turn, run_goal_turn_with_budget};
 pub use self::turn::{
     run_goal_turn_with_approved_extensions, run_goal_turn_with_budget_and_approved_extensions,
@@ -47,13 +50,14 @@ pub use self::turn::{
     run_observed_approved_extension_turn, TurnExtensions,
 };
 pub(crate) use self::turn::{
-    run_goal_turn_with_budget_and_permission_gate, run_observed_permission_turn,
+    run_goal_turn_with_budget_and_question_prompt, run_observed_permission_turn,
     ActionPermissionGate, PermissionPrompt, ProcessInterruptRegistrar,
 };
 pub(crate) use crate::contracts::goal_turn::summarize_observation_activity;
 pub use crate::contracts::goal_turn::{
-    BoundedDecisionSource, DecisionFailureCode, DecisionSource, GoalTurnError, GoalTurnResult,
-    GoalTurnStopReason, WorkspaceAction, WorkspaceObservation,
+    AgentQuestionRequest, AgentQuestionResponse, BoundedDecisionSource, DecisionFailureCode,
+    DecisionSource, GoalTurnError, GoalTurnResult, GoalTurnStopReason, WorkspaceAction,
+    WorkspaceObservation,
 };
 
 pub use self::dispatch::{

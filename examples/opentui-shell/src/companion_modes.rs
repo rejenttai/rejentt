@@ -1,11 +1,41 @@
 //! Standalone compatibility modes; neither opens a model session.
 use super::Shell;
 use crate::provider_menu::{MenuAction, ProviderMenu};
+use crate::ui::DialogResult;
 use opentui::prelude::*;
 use rejentt::frontend::scripted_preview::Run;
 use std::{cell::RefCell, error::Error, rc::Rc, time::Duration};
 
 type Result = std::result::Result<(), Box<dyn Error>>;
+
+fn handle_model_picker_result(
+    app: &App,
+    picker: &RefCell<ProviderMenu>,
+    selected: &RefCell<Option<rejentt::frontend::session_model::SessionModelRoute>>,
+    interaction: DialogResult,
+) {
+    match interaction {
+        DialogResult::ActivateSelection
+        | DialogResult::Submitted(_)
+        | DialogResult::Acknowledged => {
+            let mut picker = picker.borrow_mut();
+            match picker.activate(app) {
+                MenuAction::Select(route) => {
+                    *selected.borrow_mut() = Some(route);
+                    app.quit();
+                }
+                MenuAction::Close if !picker.back(app) => app.quit(),
+                _ => {}
+            }
+        }
+        DialogResult::Cancelled => {
+            if !picker.borrow_mut().back(app) {
+                app.quit();
+            }
+        }
+        DialogResult::Dismissed => app.quit(),
+    }
+}
 
 pub(super) fn preview() -> Result {
     let app = crate::appearance::ColorPolicy::open()?;
@@ -99,6 +129,10 @@ pub(super) fn pick_model() -> Result {
     });
     let selected = Rc::new(RefCell::new(None));
     let result = selected.clone();
+    let result_picker = picker.clone();
+    picker.borrow().on_result(move |app, interaction| {
+        handle_model_picker_result(app, result_picker.as_ref(), result.as_ref(), interaction);
+    });
     app.on_key_capture(move |cx, key| {
         let mut picker = picker.borrow_mut();
         let app = cx.app();
@@ -119,15 +153,6 @@ pub(super) fn pick_model() -> Result {
             if !picker.navigate_list(app, action) {
                 return;
             }
-        } else if key.matches("enter") {
-            match picker.activate(app) {
-                MenuAction::Select(route) => {
-                    *result.borrow_mut() = Some(route);
-                    app.quit();
-                }
-                MenuAction::Close if !picker.back(app) => app.quit(),
-                _ => {}
-            }
         } else if !(key.matches("tab") || key.matches("shift+tab") || key.matches("backtab")) {
             return;
         }
@@ -143,4 +168,39 @@ pub(super) fn pick_model() -> Result {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider_menu::{Command, FollowUpBehavior, FollowUpCapabilities};
+    use opentui::testing::TestApp;
+    use std::path::Path;
+
+    #[test]
+    fn submitted_close_result_does_not_reborrow_the_picker() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_session_list_available(false);
+        assert!(menu.open_command(
+            &app,
+            Command::Sessions,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        ));
+        let picker = RefCell::new(menu);
+        let selected = RefCell::new(None);
+
+        handle_model_picker_result(
+            &app,
+            &picker,
+            &selected,
+            DialogResult::Submitted(String::new()),
+        );
+
+        assert!(app.is_quitting());
+        assert!(selected.borrow().is_none());
+    }
 }

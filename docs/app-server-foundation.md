@@ -55,7 +55,7 @@ validation. Stdout is reserved for protocol frames.
 The first request must be `initialize`:
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"version":1,"required_capabilities":["rejentt.session-rpc.v1"],"optional_capabilities":["rejentt.live-events.v1","rejentt.approval.v1","rejentt.task-history.v1"]}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"version":1,"required_capabilities":["rejentt.session-rpc.v1"],"optional_capabilities":["rejentt.live-events.v2","rejentt.approval.v1","rejentt.task-history.v2"]}}
 ```
 
 The reply advertises only mutually selected delivery capabilities. Unknown
@@ -88,6 +88,19 @@ progress, bounded authorized output/excerpts, public provider reasoning
 summaries and provisional answers are that shared contract; unsupported
 provider capabilities are not synthesized. Final replies use the actual
 Runtime result, not assistant-generated tool status.
+
+`rejentt.live-events.v1` keeps the version 1 event schema. It omits the
+provider-exposed `awaiting_user` progress frame and strips Agent question
+details from tool settlements. `rejentt.live-events.v2` carries those values
+and uses StreamEnvelope version 2. Clients can request both; the server
+prefers v2 while retaining v1 for older attachments. The v1 projection keeps
+its invocation-local sequence contiguous after omitted frames.
+
+`rejentt.task-history.v1` keeps the version 1 activity enum and skips Agent
+question activity records while acknowledging their activity position, so a
+legacy cursor can continue. `rejentt.task-history.v2` includes the new
+`agent_question` activity kind. TaskSession checkpoint version 5 stores that
+category and continues to read the supported earlier checkpoint versions.
 
 `approval/request` identifies one exact action by thread, invocation, task,
 turn and approval UUID. Complete escaped intent is presented only to the

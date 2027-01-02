@@ -282,7 +282,7 @@ fn checkpoint_versions_one_and_two_restore_activity_without_call_ids() {
 }
 
 #[test]
-fn checkpoint_version_three_round_trips_a_valid_call_id() {
+fn checkpoint_version_three_with_a_call_id_still_restores() {
     let workspace = TempWorkspace::new();
     let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
     let task_id = session.create_task("round trip activity ID").id();
@@ -306,13 +306,15 @@ fn checkpoint_version_three_round_trips_a_valid_call_id() {
         )
         .unwrap();
 
-    let bytes = session.export_checkpoint().unwrap();
-    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&session.export_checkpoint().unwrap()).unwrap();
+    document["version"] = serde_json::json!(3);
     assert_eq!(document["version"], 3);
     assert_eq!(
         document["tasks"][0]["activity_history"][0]["tool_call_id"],
         "call-round-trip"
     );
+    let bytes = serde_json::to_vec(&document).unwrap();
 
     let restored =
         TaskSession::restore_checkpoint_in_workspace(&bytes, workspace.0.path()).unwrap();
@@ -325,7 +327,120 @@ fn checkpoint_version_three_round_trips_a_valid_call_id() {
 }
 
 #[test]
-fn checkpoint_version_three_rejects_an_invalid_call_id() {
+fn checkpoint_version_five_round_trips_agent_question_activity() {
+    let workspace = TempWorkspace::new();
+    let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
+    let task_id = session.create_task("round trip an agent question").id();
+    let task = session.get_task_mut(task_id).unwrap();
+    task.transition(TaskState::Running).unwrap();
+    let turn_id = task.create_turn().unwrap();
+    task.transition_turn(turn_id, TurnState::Running).unwrap();
+    session
+        .complete_turn_with_activity(
+            task_id,
+            turn_id,
+            TurnOutcome::Success {
+                result: "completed".to_owned(),
+            },
+            &[TurnActivitySummary::AgentQuestion],
+        )
+        .unwrap();
+
+    let bytes = session.export_checkpoint().unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(document["version"], 5);
+    assert_eq!(
+        document["tasks"][0]["activity_history"][0]["summary"]["kind"],
+        "agent_question"
+    );
+    let restored =
+        TaskSession::restore_checkpoint_in_workspace(&bytes, workspace.0.path()).unwrap();
+    assert_eq!(
+        restored.get_task(task_id).unwrap().activity_history()[0].summary(),
+        TurnActivitySummary::AgentQuestion
+    );
+}
+
+#[test]
+fn checkpoint_rejects_unknown_version_before_decoding_new_activity() {
+    let workspace = TempWorkspace::new();
+    let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
+    let task_id = session.create_task("unknown checkpoint version").id();
+    let task = session.get_task_mut(task_id).unwrap();
+    task.transition(TaskState::Running).unwrap();
+    let turn_id = task.create_turn().unwrap();
+    task.transition_turn(turn_id, TurnState::Running).unwrap();
+    session
+        .complete_turn_with_activity(
+            task_id,
+            turn_id,
+            TurnOutcome::Success {
+                result: "completed".to_owned(),
+            },
+            &[TurnActivitySummary::AgentQuestion],
+        )
+        .unwrap();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&session.export_checkpoint().unwrap()).unwrap();
+    document["version"] = serde_json::json!(6);
+    document["tasks"][0]["activity_history"][0]["summary"]["kind"] =
+        serde_json::json!("future_activity");
+    let bytes = serde_json::to_vec(&document).unwrap();
+
+    assert_eq!(
+        TaskSession::restore_checkpoint_in_workspace(&bytes, workspace.0.path()).unwrap_err(),
+        TaskSessionCheckpointError::UnsupportedVersion { version: 6 },
+    );
+}
+
+#[test]
+fn checkpoint_rejects_duplicate_json_fields_before_restoring() {
+    let workspace = TempWorkspace::new();
+    let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
+    session.create_task("duplicate checkpoint field");
+    let bytes = session.export_checkpoint().unwrap();
+    let json = String::from_utf8(bytes).unwrap();
+
+    for duplicate in [
+        json.replacen("\"version\":5", "\"version\":5,\"version\":5", 1),
+        json.replacen(
+            "\"description\":\"duplicate checkpoint field\"",
+            "\"description\":\"duplicate checkpoint field\",\"description\":\"second value\"",
+            1,
+        ),
+    ] {
+        assert_ne!(duplicate, json);
+        assert_eq!(
+            TaskSession::restore_checkpoint_in_workspace(duplicate.as_bytes(), workspace.0.path())
+                .unwrap_err(),
+            TaskSessionCheckpointError::InvalidCheckpoint,
+        );
+    }
+}
+
+#[test]
+fn private_chat_checkpoint_version_three_remains_supported() {
+    let workspace = TempWorkspace::new();
+    let root = crate::tools::capture_workspace_root_at(workspace.0.path()).unwrap();
+    let session_id = Uuid::new_v4().to_string();
+    let mut bytes = CHAT_CHECKPOINT_MAGIC.to_vec();
+    write_chat_record(
+        &mut bytes,
+        &ChatCheckpointHeader {
+            version: 3,
+            session_id: session_id.clone(),
+            task_count: 0,
+            unresolved_process_lifetime: false,
+        },
+    )
+    .unwrap();
+
+    let restored = TaskSession::restore_chat_checkpoint(bytes.as_slice(), &root).unwrap();
+    assert_eq!(restored.id().to_string(), session_id);
+}
+
+#[test]
+fn checkpoint_rejects_an_invalid_call_id() {
     let workspace = TempWorkspace::new();
     let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
     let task_id = session.create_task("reject invalid activity ID").id();

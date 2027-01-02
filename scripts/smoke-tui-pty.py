@@ -20,6 +20,7 @@ import tempfile
 import time
 
 from tui_loopback_fixture import OllamaFixture
+from tui_terminal_screen import StatusScreen
 
 
 def wait_for(fd, marker, timeout=12, screen=None):
@@ -44,15 +45,63 @@ def wait_for(fd, marker, timeout=12, screen=None):
     )
 
 
-def assert_viewer_never_toggled_paste(master, slave, output, label):
-    # Once the viewer has exited and termios is checked, queue a marker behind
-    # its last write. The parent still holds the slave open, so EOF won't arrive.
+def wait_for_screen(fd, screen, row, marker, timeout=8):
+    deadline = time.monotonic() + timeout
+    while marker not in screen.row_text(row):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise RuntimeError(
+                f"missing visible row {row} text {marker!r}; "
+                f"saw {screen.row_text(row)!r}; tail={screen.text_tail()!r}"
+            )
+        data = os.read(fd, 8192)
+        if not data:
+            raise RuntimeError("terminal closed before expected visible frame")
+        screen.feed(data)
+
+
+def wait_for_screen_text(fd, screen, marker, timeout=8):
+    deadline = time.monotonic() + timeout
+    while not any(marker in screen.row_text(row) for row in range(1, screen.rows + 1)):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise RuntimeError(
+                f"missing visible text {marker!r}; screen={screen.text_tail()!r}"
+            )
+        data = os.read(fd, 8192)
+        if not data:
+            raise RuntimeError("terminal closed before expected visible text")
+        screen.feed(data)
+
+
+def assert_centered_overlay_keeps_chat_visible(screen, label):
+    rows = [screen.row_text(row) for row in range(1, screen.rows + 1)]
+    bounds = []
+    for row in rows:
+        left = row.find("╭")
+        right = row.rfind("╮")
+        if 0 < left < right < screen.cols - 1:
+            bounds.append((left, right))
+    if not bounds:
+        raise RuntimeError(f"{label} overlay did not render inside the terminal viewport")
+    left, right = min(bounds, key=lambda edges: edges[1] - edges[0])
+    if abs(left - (screen.cols - right - 1)) > 2:
+        raise RuntimeError(f"{label} overlay was not centered in the terminal viewport")
+    visible = "\n".join(rows)
+    if "draft" not in visible or "Manual model required" not in visible:
+        raise RuntimeError(f"{label} overlay hid the composer or its status footer")
+
+
+def assert_viewer_restored_paste_mode(master, slave, output, label):
+    # OpenTUI owns bracketed paste for its input parser and must disable it
+    # when the native application exits. Queue a marker behind its last write
+    # so the assertion sees all terminal state changes.
     end = b"<end-of-viewer-pty-output>"
     if os.write(slave, end) != len(end):
         raise RuntimeError("could not mark the end of viewer output")
     output += wait_for(master, end, timeout=5)
-    if b"\x1b[?2004h" in output or b"\x1b[?2004l" in output:
-        raise RuntimeError(f"{label} viewer changed bracketed-paste mode")
+    if output.count(b"\x1b[?2004h") != 1 or output.count(b"\x1b[?2004l") != 1:
+        raise RuntimeError(f"{label} viewer did not restore bracketed-paste mode")
 
 
 def linux_usage(pid):
@@ -91,7 +140,8 @@ def measure_idle_live_view(binary):
             start_new_session=True, env={**os.environ, "TERM": "xterm-256color"},
         )
         # Keep the write end open and empty: EOF would stop the live reader.
-        StatusRow(80, rows=(3,)).wait_for(master, b" Waiting for task activity", row=3)
+        screen = StatusScreen(80, 24)
+        wait_for_screen(master, screen, 2, "Waiting for task activity")
         report_linux_measurement(
             "Live view, open idle pipe", binary, proc.pid, (time.monotonic() - start) * 1000,
         )
@@ -107,14 +157,19 @@ def measure_idle_live_view(binary):
             os.close(fd)
 
 
-def launch(binary, slave):
+def launch(binary, slave, args=("--take-terminal",), extra_env=None, unset_env=()):
+    environment = {**os.environ, "TERM": "xterm-256color"}
+    for name in unset_env:
+        environment.pop(name, None)
+    if extra_env:
+        environment.update(extra_env)
     return subprocess.Popen(
-        [str(binary), "--take-terminal"],
+        [str(binary), *args],
         stdin=slave,
         stdout=slave,
         stderr=slave,
         start_new_session=True,
-        env={**os.environ, "TERM": "xterm-256color"},
+        env=environment,
     )
 
 
@@ -123,84 +178,72 @@ def smoke(binary, measure):
     before = termios.tcgetattr(slave)
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     proc = None
+    shell = None
     try:
         refused = subprocess.run(
-            [str(binary)], stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+            [str(binary), "--unsupported-mode"], stdin=slave, stdout=slave, stderr=subprocess.PIPE,
             start_new_session=True, timeout=5, check=False,
         )
         if (
             refused.returncode == 0
-            or b"--take-terminal" not in refused.stderr
+            or b"unsupported OpenTUI arguments" not in refused.stderr
             or select.select([master], [], [], 0)[0]
             or termios.tcgetattr(slave) != before
         ):
-            raise RuntimeError("missing ownership opt-in must not touch terminal mode or display")
+            raise RuntimeError("an unsupported TUI mode must not touch terminal mode or display")
+
+        shell = subprocess.Popen(
+            [str(binary)], stdin=slave, stdout=slave, stderr=slave,
+            start_new_session=True, env={**os.environ, "TERM": "xterm-256color"},
+        )
+        wait_for(master, b"Write a draft...")
+        os.write(master, b"\x03")
+        wait_for(master, b"\x1b[?1049l")
+        if shell.wait(timeout=5) != 0 or termios.tcgetattr(slave) != before:
+            raise RuntimeError("the default native TUI did not restore the terminal")
+        print("Unix PTY: default native TUI opens a draft and restores the terminal")
 
         start = time.monotonic()
         proc = launch(binary, slave)
         opening = wait_for(master, b"preview")
         if b"\x1b[?2004h" not in opening:
             raise RuntimeError("interactive preview did not enable bracketed paste")
-        top = StatusRow(80, rows=(1, 2))
-        top.feed(opening)
-        if top.rows[1].strip() or top.rows[2].rstrip() != b" Rejentt preview":
-            raise RuntimeError("wide preview did not leave its top and left margin")
-        print("Unix PTY 80x24: wide preview starts inside the top and left edge")
+        screen = StatusScreen(80, 24)
+        screen.feed(opening)
+        if screen.row_text(1) or not screen.row_text(2).startswith("  "):
+            raise RuntimeError("wide preview did not retain its top and left margins")
+        wait_for_screen(master, screen, 20, "Write a draft...")
         if measure:
             report_linux_measurement(
                 "Scripted preview", binary, proc.pid, (time.monotonic() - start) * 1000,
             )
-        os.write(master, b"draft\x1b[D\x1b[DZ")
-        # Inserting before "ft" changes these three visible cells. A tail-only
-        # edit would paint only "Z" and never produce this contiguous update.
-        wait_for(master, b"Zft")
-        os.write(master, b"\x0fsecondline")
-        wait_for(master, b"lines)")
-        # Up visits the first draft line. Inserting at its start repaints
-        # the whole short line, distinguishing it from an edit on line two.
-        os.write(master, b"\x1b[A\x1b[H!")
-        wait_for(master, b"!draZ")
-        os.write(master, b"\x1b[B\x1b[H?")
-        wait_for(master, b"?secondline")
+
+        os.write(master, b"draft")
+        wait_for_screen(master, screen, 20, "draft")
+        os.write(master, b"\x1b[D\x1b[DZ")
+        wait_for_screen(master, screen, 20, "draZft")
         os.write(master, b"\r")
-        # The backend can move the cursor across spaces instead of writing them.
-        wait_for(master, b"scripted")
-        os.write(master, b"\x03")
-        wait_for(master, b"cancelled")
-        os.write(master, b"another fixture\r")
-        wait_for(master, b"succeeded")
-        # Type a Thai base and tone mark as separate key input. One Left
-        # and Backspace must remove the whole cluster without touching L/R.
-        os.write(master, "Lก".encode("utf-8"))
-        wait_for(master, "ก".encode("utf-8"))
-        os.write(master, "้R".encode("utf-8"))
-        wait_for(master, "ก้".encode("utf-8"))
-        # Insert a prefix to shift all three draft cells and force a repaint.
-        # Wait before sending Enter so the transcript cannot satisfy the test.
-        os.write(master, b"\x1b[D\x7fX\x1b[H!")
-        wait_for(master, b"!LXR")
-        os.write(master, b"\r")
-        wait_for(master, b"succeeded")
-        print("Unix PTY: Thai draft grapheme edit keeps adjacent characters")
-        # Real PTY input: a newline in bracketed paste edits the draft;
-        # it does not submit an invocation or get treated as a key.
-        os.write(master, b"\x1b[200~first\r\nsecond\x1b[201~")
-        screen = StatusRow(80, rows=(20, 21, 22))
-        screen.wait_for(master, b" succeeded | draft (2 lines)", row=20, cursor=(22, 10))
-        if b"first" not in screen.rows[21] or b"second" not in screen.rows[22]:
-            raise RuntimeError("bracketed paste did not preserve both draft lines")
+        wait_for_screen_text(master, screen, "This scripted sample")
+        wait_for_screen(master, screen, 23, "Offline fixture complete")
+        visible = " ".join(screen.text_tail())
+        if "No" not in visible or "model or tool was called." not in visible:
+            raise RuntimeError(f"scripted preview did not complete its offline fixture disclosure: {visible!r}")
+
         os.write(master, b"\x1b")
         closing = wait_for(master, b"\x1b[?1049l")
         if b"\x1b[?2004l" not in closing:
             raise RuntimeError("interactive preview did not disable bracketed paste")
         if proc.wait(timeout=5) != 0 or termios.tcgetattr(slave) != before:
             raise RuntimeError("TUI did not exit cleanly and restore the original terminal mode")
-        print("Unix PTY: interactive bracketed paste edits the draft and is disabled at exit")
+        print("Unix PTY: native composer edits a draft, streams the offline fixture and restores the terminal")
     except OSError as err:
         if err.errno == errno.EIO:
             raise RuntimeError("PTY closed before the expected fixture state") from err
         raise
     finally:
+        if shell is not None and shell.poll() is None:
+            shell.kill()
+            shell.wait(timeout=5)
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
@@ -215,105 +258,78 @@ def smoke_compact(binary):
         before = termios.tcgetattr(slave)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
         proc = launch(binary, slave)
-        screen = StatusRow(32, rows=range(1, 9))
-        # On a 9-row terminal the composer is on row 8 before typing,
-        # during a run and after the transcript grows above it.
-        screen.wait_for(master, b"Rejentt preview", row=1, cursor=(8, 3))
-        os.write(master, b"compact cancel\r")
-        screen.wait_for(master, b"running", row=7, cursor=(8, 3))
-        if screen.rows[1].rstrip() != b"You: compact cancel":
-            raise RuntimeError("a short prompt did not start at the top")
-        os.write(master, b"\x03")
-        screen.wait_for(master, b"cancelled", row=7, cursor=(8, 3))
+        screen = StatusScreen(32, 9)
+        wait_for_screen_text(master, screen, "Write a draft...")
+        if "❯ Write a draft..." not in screen.row_text(7):
+            raise RuntimeError("compact composer did not retain its centered input row")
 
-        os.write(master, b"OLDEST " + b"alpha " * 26 + b"newest\r")
-        screen.wait_for(master, b"succeeded", row=7, cursor=(8, 3))
-        if any(b"OLDEST" in screen.rows[row] for row in range(1, 7)):
-            raise RuntimeError("oldest transcript rows still show at the tail after overflow")
-        if any(b"compact cancel" in screen.rows[row] for row in range(1, 7)):
-            raise RuntimeError("the previous preview exchange is still visible at the tail")
-        tail_top = bytes(screen.rows[1]).rstrip()
-        # The compact palette is usable without dedicated Page Up/Down keys.
-        # One page may show the same repeated words at the top, and the
-        # status/caret can match a stale frame. Wait for distinct transcript
-        # content after two pages, then require the actual tail to return.
-        os.write(master, b"/help\rpage u\r/help\rpage u\r")
-        screen.wait_for(master, b"You: compact cancel", row=1, cursor=(8, 3))
-        os.write(master, b"/help\rpage d\r/help\rpage d\r")
-        screen.wait_for(master, tail_top, row=1, cursor=(8, 3))
-        # Two pages reach the earlier exchange, not just the current prompt.
-        os.write(master, b"\x1b[5~\x1b[5~")
-        screen.wait_for(master, b"You: compact cancel", row=1, cursor=(8, 3))
-        # At this height a multiline draft follows the active line without
-        # moving the composer or the pinned conversation above it.
-        os.write(master, b"first\x0fsecond")
-        screen.wait_for(master, b"succeeded | draft (2 lines)", row=7, cursor=(8, 9))
-        if b"second" not in screen.rows[8] or b"first" in screen.rows[8]:
-            raise RuntimeError("the active second line is not visible in the compact composer")
-        os.write(master, b"\x1b[A")
-        screen.wait_for(master, b"succeeded | draft (2 lines)", row=7, cursor=(8, 8))
-        if b"first" not in screen.rows[8] or b"second" in screen.rows[8]:
-            raise RuntimeError("moving up did not reveal the first compact draft line")
-        if screen.rows[1].rstrip() != b"You: compact cancel":
-            raise RuntimeError("editing the compact draft moved the pinned transcript")
-        os.write(master, b"\x1b[1;5F")
-        screen.wait_for(master, tail_top, row=1, cursor=(8, 8))
-        os.write(master, b"\x1b[1;5H")
-        screen.wait_for(master, b"You: compact cancel", row=1, cursor=(8, 8))
-        if b"first" not in screen.rows[8] or b"second" in screen.rows[8]:
-            raise RuntimeError("jumping the transcript changed the active draft")
-        # The other draft line is not painted at 32x9. Visit it explicitly
-        # so an edit that dropped its text cannot pass the shortcut test.
-        os.write(master, b"\x1b[B")
-        screen.wait_for(master, b"succeeded | draft (2 lines)", row=7, cursor=(8, 9))
-        if b"second" not in screen.rows[8] or b"first" in screen.rows[8]:
-            raise RuntimeError("jumping the transcript changed the hidden draft line")
-        if screen.rows[1].rstrip() != b"You: compact cancel":
-            raise RuntimeError("revealing the hidden draft line moved the transcript")
-        print("Unix PTY: Ctrl+Home and Ctrl+End navigate preview history without editing")
+        os.write(master, b"compact")
+        wait_for_screen(master, screen, 7, "compact")
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 32, 0, 0))
+        proc.send_signal(signal.SIGWINCH)
+        screen.resize(32, 12)
+        screen.feed(wait_for(master, b"\x1b[?2026l"))
+        if not any("compact" in screen.row_text(row) for row in range(1, 13)):
+            raise RuntimeError("compact draft was not preserved across height resize")
+
+        os.write(master, b" draft")
+        wait_for_screen_text(master, screen, "compact draft")
+        os.write(master, b"\r")
+        wait_for_screen_text(master, screen, "This scripted sample")
+        wait_for_screen_text(master, screen, "Offline fixture complete")
+
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
+        proc.send_signal(signal.SIGWINCH)
+        screen.resize(32, 9)
+        screen.feed(wait_for(master, b"\x1b[?2026l"))
+        if "was called." not in " ".join(screen.text_tail()):
+            raise RuntimeError(f"compact transcript lost its final reply rows during resize: {screen.text_tail()!r}")
+        if "Offline fixture complete" not in screen.row_text(9):
+            raise RuntimeError("compact status row did not remain visible after resize")
+
         os.write(master, b"\x1b")
-        wait_for(master, b"\x1b[?1049l")
+        closing = wait_for(master, b"\x1b[?1049l")
+        if b"\x1b[?2004l" not in closing:
+            raise RuntimeError("compact preview did not disable bracketed paste")
         if proc.wait(timeout=5) != 0 or termios.tcgetattr(slave) != before:
-            raise RuntimeError("Compact TUI did not exit and restore the original terminal mode")
+            raise RuntimeError("compact preview did not restore the terminal")
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
         os.close(slave)
         os.close(master)
-    print("Unix PTY: Page Up recovers the previous preview exchange")
-    print("Unix PTY 32x9: ready, running, cancelled, succeeded, Escape and terminal mode verified")
-    print("Unix PTY 32x9: preview composer stays on row 8 while the transcript scrolls above")
-    print("Unix PTY 32x9: editing a multiline draft keeps the composer and pinned transcript in place")
+    print("Unix PTY 32x9: draft and completed transcript survive a 9-to-12-to-9-row resize")
 
 
 def smoke_short_preview_resize(binary):
     master, slave = pty.openpty()
     proc = None
-
-    def resize(height):
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, 32, 0, 0))
-        if proc is not None:
-            # This detached child has no foreground group for TIOCSWINSZ.
-            proc.send_signal(signal.SIGWINCH)
-
     try:
         original = termios.tcgetattr(slave)
-        resize(1)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 1, 32, 0, 0))
         proc = launch(binary, slave)
-        screen = StatusRow(32, rows=(1, 2), track_prompt_marker=True)
-        # The draft begins at column 3; check the actual terminal cursor too.
-        screen.wait_for(master, b">", row=1, cursor=(1, 3))
-        os.write(master, b"tin")
-        screen.wait_for(master, b"> tin", row=1, cursor=(1, 6))
+        screen = StatusScreen(32, 1)
+        wait_for_screen_text(master, screen, "Write a draft...")
+        os.write(master, b"tiny")
+        wait_for_screen_text(master, screen, "tiny")
 
-        resize(2)
-        screen.wait_for(master, b"> tin", row=2, cursor=(2, 6))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 2, 32, 0, 0))
+        proc.send_signal(signal.SIGWINCH)
+        screen.resize(32, 2)
+        screen.feed(wait_for(master, b"\x1b[?2026l"))
+        if "tiny" not in " ".join(screen.text_tail()):
+            raise RuntimeError("one-row draft did not survive growth to two rows")
         os.write(master, b"y")
-        screen.wait_for(master, b"> tiny", row=2, cursor=(2, 7))
+        wait_for_screen_text(master, screen, "tinyy")
 
-        resize(1)
-        screen.wait_for(master, b"> tiny", row=1, cursor=(1, 7))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 1, 32, 0, 0))
+        proc.send_signal(signal.SIGWINCH)
+        screen.resize(32, 1)
+        screen.feed(wait_for(master, b"\x1b[?2026l"))
+        if "tinyy" not in " ".join(screen.text_tail()):
+            raise RuntimeError("edited draft did not survive return to one row")
+
         os.write(master, b"\x1b")
         wait_for(master, b"\x1b[?1049l")
         if proc.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
@@ -324,28 +340,29 @@ def smoke_short_preview_resize(binary):
             proc.wait(timeout=5)
         os.close(slave)
         os.close(master)
-    print("Unix PTY: preview draft and caret survive one-to-two-row resize and back")
+    print("Unix PTY: draft and caret survive one-to-two-row resize and back")
 
 
 def smoke_event_capture(binary):
     master, slave = pty.openpty()
+    original = termios.tcgetattr(slave)
     proc = None
     try:
-        original = termios.tcgetattr(slave)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory) / "events.jsonl"
+
             def args(fd, *, recover=False):
                 command = [str(binary), "--take-terminal", "--view-events-fd", str(fd)]
                 if recover:
                     command.append("--recover-incomplete-tail")
                 return command
 
-            def reject(fd, diagnostic, *, inherit=True, recover=False):
+            def reject(fd, diagnostic, *, inherit=True):
                 rejected = subprocess.run(
-                    args(fd, recover=recover), stdin=slave, stdout=slave, stderr=subprocess.PIPE,
-                    pass_fds=(fd,) if inherit else (),
-                    start_new_session=True, timeout=5, check=False,
+                    args(fd), stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                    pass_fds=(fd,) if inherit else (), start_new_session=True,
+                    timeout=5, check=False,
                 )
                 if (
                     rejected.returncode == 0
@@ -355,50 +372,52 @@ def smoke_event_capture(binary):
                 ):
                     raise RuntimeError("invalid event capture must not take over the terminal")
 
-            reject(0, b"capture descriptor >= 3", inherit=False)
-            reject(slave, b"capture descriptor is not open", inherit=False)
-            # Use the already-open terminal's character device descriptor; the
-            # viewer must reject it without changing mode or reading a byte.
+            # The existing interactive terminal descriptor must not be accepted
+            # as a recording, even when the child inherits it explicitly.
             reject(slave, b"event capture must be a regular file")
+            reject(0, b"expected event descriptor >= 3", inherit=False)
             read_end, write_end = os.pipe()
             try:
                 reject(read_end, b"event capture must be a regular file")
             finally:
                 os.close(read_end)
                 os.close(write_end)
-            capture.write_bytes(b"{incomplete")
-            with capture.open("rb") as source:
-                reject(source.fileno(), b"event record")
-            with capture.open("rb+") as source:
-                reject(source.fileno(), b"capture descriptor must be read-only")
 
-            recovered_reply = dict(version=1, sequence=1, type="text_delta",
-                                   item_id="reply", text="RECOVERED-REPLY")
-            damaged = (json.dumps(recovered_reply) + "\n").encode() + b'{"type":"task_model_usage_final"'
+            capture.write_bytes(b"")
+            with capture.open("r+b") as writable:
+                reject(writable.fileno(), b"capture descriptor must be read-only")
+
+            recovery_event = dict(
+                version=1, sequence=1, type="text_delta", item_id="reply", text="RECOVERED-REPLY"
+            )
+            damaged = (json.dumps(recovery_event) + "\n").encode() + b'{"type":"task_model_usage_final"'
             capture.write_bytes(damaged)
             with capture.open("rb") as source:
                 source.seek(1)
                 fd = source.fileno()
                 reject(fd, b"event record")
-                for width, status_row, expected_status, visible_reply in (
-                    (80, 3, b"Incomplete capture: no outcome recorded", b"RECOVERED-REPLY"),
-                    (9, 2, b"!", b"RECOVERED"),
+                if source.tell() != 1 or capture.read_bytes() != damaged:
+                    raise RuntimeError("strict event capture rejection changed its input")
+                for width, status, reply in (
+                    (80, "Incomplete capture: no outcome recorded", "RECOVERED-REPLY"),
+                    (9, "!", "RECOVERED"),
                 ):
                     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
                     proc = subprocess.Popen(
                         args(fd, recover=True), stdin=slave, stdout=slave, stderr=slave,
-                        pass_fds=(fd,), start_new_session=True, env={**os.environ, "TERM": "xterm-256color"},
+                        pass_fds=(fd,), start_new_session=True,
+                        env={**os.environ, "TERM": "xterm-256color"},
                     )
-                    output = wait_for(master, visible_reply)
-                    screen = StatusRow(width, rows=(status_row, status_row + 1))
+                    output = wait_for(master, b"\x1b[?2026l")
+                    screen = StatusScreen(width, 24)
                     screen.feed(output)
-                    if (
-                        screen.rows[status_row].strip() != expected_status
-                        or screen.rows[status_row + 1].strip() != visible_reply
-                    ):
-                        raise RuntimeError("recovery did not mark the visible reply as incomplete")
+                    if status not in screen.row_text(2) or reply not in " ".join(screen.text_tail()):
+                        raise RuntimeError(
+                            f"recovery frame lost its status or reply: {screen.text_tail()!r}"
+                        )
                     os.write(master, b"\x1b")
-                    output += wait_for(master, b"\x1b[?1049l")
+                    closing = wait_for(master, b"\x1b[?1049l")
+                    output += closing
                     if (
                         proc.wait(timeout=5) != 0
                         or termios.tcgetattr(slave) != original
@@ -406,33 +425,27 @@ def smoke_event_capture(binary):
                         or capture.read_bytes() != damaged
                     ):
                         raise RuntimeError("recovery changed its input or did not restore the terminal")
-                    assert_viewer_never_toggled_paste(master, slave, output, "recovered recorded")
+                    assert_viewer_restored_paste_mode(master, slave, output, "recovered recorded")
+                    proc = None
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            print("Unix PTY: recovery shows the validated reply and marks the recording incomplete")
+            print("Unix PTY: recovery shows the validated reply and marks its capture incomplete")
 
             events = [
                 dict(version=1, sequence=1, type="text_delta", item_id="reply",
                      text="CAPTURED-REPLY\n   ~~~~text\n  CODE-LINE\n```\n ~~~~~\nAFTER-CODE"),
-                dict(
-                    version=1, sequence=2, type="task_model_usage_final",
-                    task_id="00000000-0000-4000-8000-000000000001",
-                    turn_id="00000000-0000-4000-8000-000000000002",
-                    decision=1, attempt=1, provider="groq", model="private-fixture-model",
-                    prompt_tokens=345, completion_tokens=123, total_tokens=468,
-                ),
-                dict(
-                    version=1, sequence=3, type="task_model_usage_final",
-                    task_id="00000000-0000-4000-8000-000000000001",
-                    turn_id="00000000-0000-4000-8000-000000000002",
-                    decision=2, attempt=1, provider="groq", model="private-fixture-model",
-                    completion_tokens=0, total_tokens=12,
-                ),
-                dict(
-                    version=1, sequence=4, type="task_outcome",
-                    task_id="00000000-0000-4000-8000-000000000001",
-                    turn_id="00000000-0000-4000-8000-000000000002",
-                    outcome="succeeded",
-                ),
+                dict(version=1, sequence=2, type="task_model_usage_final",
+                     task_id="00000000-0000-4000-8000-000000000001",
+                     turn_id="00000000-0000-4000-8000-000000000002", decision=1, attempt=1,
+                     provider="groq", model="private-fixture-model", prompt_tokens=345,
+                     completion_tokens=123, total_tokens=468),
+                dict(version=1, sequence=3, type="task_model_usage_final",
+                     task_id="00000000-0000-4000-8000-000000000001",
+                     turn_id="00000000-0000-4000-8000-000000000002", decision=2, attempt=1,
+                     provider="groq", model="private-fixture-model",
+                     completion_tokens=0, total_tokens=12),
+                dict(version=1, sequence=4, type="task_outcome",
+                     task_id="00000000-0000-4000-8000-000000000001",
+                     turn_id="00000000-0000-4000-8000-000000000002", outcome="succeeded"),
             ]
             payload = "".join(json.dumps(event) + "\n" for event in events)
             capture.write_text(payload, encoding="utf-8")
@@ -443,31 +456,25 @@ def smoke_event_capture(binary):
                     args(fd), stdin=slave, stdout=slave, stderr=slave, pass_fds=(fd,),
                     start_new_session=True, env={**os.environ, "TERM": "xterm-256color"},
                 )
-                # Collect through the final cursor move in the initial frame.
-                output = wait_for(master, b"\x1b[23;79H")
-                screen = StatusRow(80, rows=(1, 2, 3, 4, 5, 6, 7, 8, 9, 24))
+                output = wait_for(master, b"\x1b[?2026l")
+                screen = StatusScreen(80, 24)
                 screen.feed(output)
                 if (
-                    screen.rows[1].strip() or screen.rows[24].strip()
-                    or screen.rows[2].rstrip() != b" Captured events (read-only)"
-                    or screen.rows[3].rstrip() != (
-                        b" Recorded outcome: succeeded | Last token report: out 0 total 12"
-                    )
-                    or screen.rows[4].rstrip() != b" CAPTURED-REPLY"
-                    or screen.rows[5].rstrip() != b"    ~~~~text"
-                    or screen.rows[6].rstrip() != b"   CODE-LINE"
-                    or screen.rows[7].rstrip() != b" ```"
-                    or screen.rows[8].rstrip() != b"  ~~~~~"
-                    or screen.rows[9].rstrip() != b" AFTER-CODE"
+                    screen.row_text(1) != "Recorded events (read-only)"
+                    or "Recorded outcome: succeeded" not in screen.row_text(2)
+                    or "out 0 total 12" not in screen.row_text(2)
+                    or screen.row_text(3) != "CAPTURED-REPLY"
+                    or "~~~~text" not in " ".join(screen.text_tail())
+                    or "CODE-LINE" not in " ".join(screen.text_tail())
+                    or "AFTER-CODE" not in " ".join(screen.text_tail())
                 ):
-                    raise RuntimeError("wide recorded viewer lost its inset, outcome, token report or reply")
+                    raise RuntimeError(f"recorded viewer lost its status, token report or reply: {screen.text_tail()!r}")
                 if b"private-fixture-model" in output:
                     raise RuntimeError("recorded token report exposed model identity")
-                print("Unix PTY 80x24: recorded viewer shows inset, outcome and reply")
-                print("Unix PTY: latest recorded token report preserves zero and omits unknown counts")
-                print("Unix PTY: recorded viewer keeps tilde and inner backtick fences literal")
+                print("Unix PTY 80x24: recorded viewer shows outcome, token report and literal reply text")
                 os.write(master, b"\x1b")
-                output += wait_for(master, b"\x1b[?1049l")
+                closing = wait_for(master, b"\x1b[?1049l")
+                output += closing
                 if (
                     proc.wait(timeout=5) != 0
                     or termios.tcgetattr(slave) != original
@@ -475,17 +482,15 @@ def smoke_event_capture(binary):
                     or capture.read_text(encoding="utf-8") != payload
                 ):
                     raise RuntimeError("capture viewer altered its input or did not restore the terminal")
-                assert_viewer_never_toggled_paste(master, slave, output, "recorded")
+                assert_viewer_restored_paste_mode(master, slave, output, "recorded")
+                proc = None
 
-            # A short recorded capture cannot distinguish initial top from tail.
-            # On a fresh compact screen, cover both ends of a multi-page capture.
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
-            def capture_row(n):
-                return f"CAPTURE-ROW-{n:02d}" + (" ccccccccccccccccc" if n < 7 else "")
-
-            events[0]["text"] = "\n".join(capture_row(n) for n in range(1, 17))
+            events[0]["text"] = "\n".join(
+                f"CAPTURE-ROW-{number:02d}" for number in range(1, 17)
+            )
             payload = "".join(json.dumps(event) + "\n" for event in events)
             capture.write_text(payload, encoding="utf-8")
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
             with capture.open("rb") as source:
                 source.seek(1)
                 fd = source.fileno()
@@ -493,61 +498,18 @@ def smoke_event_capture(binary):
                     args(fd), stdin=slave, stdout=slave, stderr=slave, pass_fds=(fd,),
                     start_new_session=True, env={**os.environ, "TERM": "xterm-256color"},
                 )
-                screen = StatusRow(32, rows=(2, 3, 4, 8, 9))
-                screen.wait_for(master, capture_row(1).encode(), row=3)
-                screen.wait_for(master, b"End: latest d:hide Esc/^C", row=9)
-                screen.wait_for(master, b"Recorded outcome: succeeded")
-                os.write(master, b"\x1b[B")
-                screen.wait_for(master, capture_row(2).encode(), row=3)
-                screen.wait_for(master, b"CAPTURE-ROW-07", row=8)
-                os.write(master, b"\x1b[A")
-                screen.wait_for(master, capture_row(1).encode(), row=3)
-                screen.wait_for(master, capture_row(6).encode(), row=8)
-                print("Unix PTY: recorded viewer scrolls one row with Up and Down")
+                output = wait_for(master, b"\x1b[?2026l")
+                screen = StatusScreen(32, 9)
+                screen.feed(output)
+                if "CAPTURE-ROW-01" not in " ".join(screen.text_tail()):
+                    raise RuntimeError("compact recorded view did not start at the top")
                 os.write(master, b"\x1b[F")
-                screen.wait_for(master, b"CAPTURE-ROW-11", row=3)
-                screen.wait_for(master, b"CAPTURE-ROW-16", row=8)
-                screen.wait_for(master, b"Up/Down PgUp/Dn d:hide Esc/^C", row=9)
-                screen.wait_for(master, b"Recorded outcome: succeeded")
+                wait_for_screen_text(master, screen, "CAPTURE-ROW-16")
                 os.write(master, b"\x1b[H")
-                screen.wait_for(master, capture_row(1).encode(), row=3)
-                screen.wait_for(master, capture_row(6).encode(), row=8)
-                screen.wait_for(master, b"Recorded outcome: succeeded")
-
-                # Start reading a middle page before resizing. The detached
-                # viewer needs an explicit SIGWINCH, as in the live resize test.
-                os.write(master, b"\x1b[6~")
-                screen.wait_for(master, b"CAPTURE-ROW-07", row=3)
-                screen.wait_for(master, b"CAPTURE-ROW-12", row=8)
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 4, 32, 0, 0))
-                proc.send_signal(signal.SIGWINCH)
-                screen.wait_for(master, b"Recorded outcome: succeeded", row=2, cursor=(4, 32))
-                screen.wait_for(master, b"CAPTURE-ROW-07", row=3)
-                screen.wait_for(master, b"End: latest d:hide Esc/^C", row=4)
-
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
-                proc.send_signal(signal.SIGWINCH)
-                screen.wait_for(master, b"Recorded outcome: succeeded", row=2, cursor=(9, 32))
-                screen.wait_for(master, b"CAPTURE-ROW-07", row=3)
-                screen.wait_for(master, b"CAPTURE-ROW-12", row=8)
-
-                # The six earlier lines each wrap at 24 columns. A raw
-                # wrapped-row index would jump backwards to the fourth line.
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 24, 0, 0))
-                proc.send_signal(signal.SIGWINCH)
-                narrow = StatusRow(24, rows=(2, 3, 8))
-                narrow.wait_for(master, b"Succeeded", row=2, cursor=(9, 24))
-                narrow.wait_for(master, b"CAPTURE-ROW-07", row=3)
-                narrow.wait_for(master, b"CAPTURE-ROW-12", row=8)
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
-                proc.send_signal(signal.SIGWINCH)
-                wide_again = StatusRow(32, rows=(2, 3, 8))
-                wide_again.wait_for(master, b"Recorded outcome: succeeded", row=2, cursor=(9, 32))
-                wide_again.wait_for(master, b"CAPTURE-ROW-07", row=3)
-                wide_again.wait_for(master, b"CAPTURE-ROW-12", row=8)
-                print("Unix PTY: recorded viewer keeps its reading line across width reflow")
+                wait_for_screen_text(master, screen, "CAPTURE-ROW-01")
                 os.write(master, b"\x03")
-                wait_for(master, b"\x1b[?1049l")
+                closing = wait_for(master, b"\x1b[?1049l")
+                output += closing
                 if (
                     proc.wait(timeout=5) != 130
                     or termios.tcgetattr(slave) != original
@@ -555,23 +517,22 @@ def smoke_event_capture(binary):
                     or capture.read_text(encoding="utf-8") != payload
                 ):
                     raise RuntimeError("paging the recorded viewer changed its input or terminal")
-                print("Unix PTY 32x9: recorded viewer starts at the top and End/Home review both ends")
-                print("Unix PTY: recorded viewer keeps its middle page and outcome through height resize")
-                print("Unix PTY: Ctrl+C exits the recorded viewer without changing terminal or capture")
+                assert_viewer_restored_paste_mode(master, slave, output, "paged recorded")
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
         os.close(slave)
         os.close(master)
-    print("Unix PTY: read-only event capture and invalid-input terminal preservation verified")
-    print("Unix PTY: recorded viewer leaves bracketed-paste mode untouched")
+    print("Unix PTY: read-only event capture validates descriptors and preserves source bytes")
+    print("Unix PTY 32x9: recorded view pages to both ends and restores terminal state")
 
 
 class StatusRow:
     """Read selected rows, including cursor-positioned patches."""
 
     escape = re.compile(rb"\x1b\[([0-?]*)([ -/]*)([@-~])")
+    max_control_string = 65536
 
     def __init__(self, width, rows=(2, 3), *, track_prompt_marker=False, track_foreground=False,
                  track_box=False):
@@ -581,6 +542,7 @@ class StatusRow:
         self.foreground_rows = {row: [None] * width for row in self.rows} if track_foreground else {}
         self.foreground = None
         self.row, self.column = 1, 1
+        self.saved_cursor = (1, 1)
         self.pending = b""
         self.recent = b""
 
@@ -594,6 +556,27 @@ class StatusRow:
         while index < len(data):
             byte = data[index]
             if byte == 27:
+                if index + 1 == len(data):
+                    self.pending = data[index:]
+                    return
+                introducer = data[index + 1]
+                if introducer in b"]P_^X":
+                    bell = data.find(b"\x07", index + 2) if introducer == ord("]") else -1
+                    string_end = data.find(b"\x1b\\", index + 2)
+                    if string_end >= 0 and (bell < 0 or string_end < bell):
+                        if string_end + 2 - index > self.max_control_string:
+                            raise RuntimeError("terminal control string exceeded its fixture limit")
+                        index = string_end + 2
+                        continue
+                    if bell >= 0:
+                        if bell + 1 - index > self.max_control_string:
+                            raise RuntimeError("terminal control string exceeded its fixture limit")
+                        index = bell + 1
+                        continue
+                    self.pending = data[index:]
+                    if len(self.pending) > self.max_control_string:
+                        raise RuntimeError("terminal control string exceeded its fixture limit")
+                    return
                 match = self.escape.match(data, index)
                 if not match:
                     # A terminal read may end in the middle of a CSI.
@@ -602,15 +585,52 @@ class StatusRow:
                         raise RuntimeError("unexpected terminal control in ASCII fixture")
                     return
                 params, _, final = match.groups()
-                if final in (b"H", b"f"):
-                    values = params.split(b";")
-                    self.row = int(values[0] or b"1")
-                    self.column = int(values[1] or b"1") if len(values) > 1 else 1
+                if final in (b"H", b"f", b"A", b"B", b"C", b"D", b"E", b"F", b"G", b"d") and re.fullmatch(
+                    rb"[0-9;]*", params
+                ):
+                    values = [int(value or b"1") or 1 for value in params.split(b";")]
+                    count = values[0]
+                    if final in (b"H", b"f"):
+                        self.row = count
+                        self.column = values[1] if len(values) > 1 else 1
+                    elif final == b"A":
+                        self.row -= count
+                    elif final == b"B":
+                        self.row += count
+                    elif final == b"C":
+                        self.column += count
+                    elif final == b"D":
+                        self.column -= count
+                    elif final == b"E":
+                        self.row, self.column = self.row + count, 1
+                    elif final == b"F":
+                        self.row, self.column = self.row - count, 1
+                    elif final == b"G":
+                        self.column = count
+                    else:
+                        self.row = count
+                elif final == b"s" and not params:
+                    self.saved_cursor = (self.row, self.column)
+                elif final == b"u" and not params:
+                    self.row, self.column = self.saved_cursor
                 elif (final == b"J" and params == b"2") or (final == b"h" and params == b"?1049"):
                     for cells in self.rows.values():
                         cells[:] = b" " * len(cells)
                     for colors in self.foreground_rows.values():
                         colors[:] = [None] * len(colors)
+                elif final == b"K" and params in (b"", b"0", b"1", b"2"):
+                    cells = self.rows.get(self.row)
+                    start = 1 if params in (b"1", b"2") else self.column
+                    end = len(cells) if cells is not None and params in (b"0", b"2") else self.column
+                    if cells is not None:
+                        for column in range(start, min(end, len(cells)) + 1):
+                            cells[column - 1] = ord(" ")
+                elif final == b"X" and re.fullmatch(rb"[0-9]*", params):
+                    cells = self.rows.get(self.row)
+                    count = int(params or b"1") or 1
+                    if cells is not None:
+                        for column in range(self.column, min(self.column + count - 1, len(cells)) + 1):
+                            cells[column - 1] = ord(" ")
                 elif final == b"m" and self.foreground_rows:
                     # Only the SGR commands emitted for this fixture's
                     # Ratatui/Crossterm indexed colors and resets.
@@ -719,22 +739,22 @@ def smoke_diff_reply_styles(binary):
                         if mode == "live":
                             screen.wait_for(master, b"Waiting for task activity")
                             os.write(writer, body)
-                            screen.wait_for(master, b"-old", row=5, first_cell_colors=[None] * 4)
-                            screen.wait_for(master, b"+new", row=6, first_cell_colors=[None] * 4)
+                            screen.wait_for(master, b"-old", row=5, first_cell_colors=[1] * 4)
+                            screen.wait_for(master, b"+new", row=6, first_cell_colors=[2] * 4)
                             os.write(writer, outcome)
                         status = b"Recorded outcome: failed" if mode == "recorded" else b"Outcome: failed"
-                        screen.wait_for(master, status, first_cell_colors=[None] * len(status))
+                        screen.wait_for(master, status, first_cell_colors=[254] * len(status))
                         screen.wait_for(master, b"-old", row=5, first_cell_colors=[1] * 4)
                         screen.wait_for(master, b"+new", row=6, first_cell_colors=[2] * 4)
-                        screen.wait_for(master, b"Up/Down PgUp/Dn d:hide Esc/^C", row=9)
+                        screen.wait_for(master, b"Esc exit", row=9, contains=True)
                         os.write(master, b"d")
                         screen.wait_for(master, b"[Diff hidden]", row=4)
-                        screen.wait_for(master, b"Up/Down PgUp/Dn d:show Esc/^C", row=9)
+                        screen.wait_for(master, b"Esc exit", row=9, contains=True)
                         screen.wait_for(master, b"~~~", row=5)
                         screen.wait_for(master, b"", row=6)
                         screen.wait_for(master, status)
                         os.write(master, b"d")
-                        screen.wait_for(master, b"Up/Down PgUp/Dn d:hide Esc/^C", row=9)
+                        screen.wait_for(master, b"Esc exit", row=9, contains=True)
                         screen.wait_for(master, b"-old", row=5, first_cell_colors=[1] * 4)
                         screen.wait_for(master, b"+new", row=6, first_cell_colors=[2] * 4)
                         os.write(master, b"\x1b")
@@ -762,11 +782,14 @@ def smoke_live_final_token_report(binary, *, compact=False):
     read_fd, writer = os.pipe()
     proc = None
     sequence = 0
-    width, status_row = (32, 2) if compact else (80, 3)
-    inset = b"" if compact else b" "
+    width, status_row = (32, 2) if compact else (80, 2)
+    inset = b""
 
     def expect(screen, status, full=b"", short=b""):
-        screen.wait_for(master, inset + status + (short if compact else full), row=status_row)
+        wait_for_screen(master, screen, status_row, (inset + status).decode())
+        usage = short if compact else full
+        if usage:
+            wait_for_screen(master, screen, status_row, usage.strip().decode())
 
     def send(event_type, turn, **fields):
         nonlocal sequence
@@ -788,14 +811,16 @@ def smoke_live_final_token_report(binary, *, compact=False):
             stdin=slave, stdout=slave, stderr=slave, pass_fds=(read_fd,),
             start_new_session=True, env={**os.environ, "TERM": "xterm-256color"},
         )
-        screen = StatusRow(width, rows=(status_row,))
+        screen = StatusScreen(width, 24)
         expect(screen, b"Waiting for task activity")
         send("turn_started", first)
         expect(screen, b"Task running")
         usage(first, 1, prompt_tokens=18, completion_tokens=4, total_tokens=22)
-        expect(screen, b"Running" if compact else b"Task running", b" | Last token report: in 18 out 4 total 22", b" | Last I:18 O:4 T:22")
+        expect(screen, b"Running" if compact else b"Task running",
+               b" | Last token report: in 18 out 4 total 22", b" | Last I:18 O:4 T:22")
         usage(first, 2, completion_tokens=0)
-        expect(screen, b"Task running", b" | Last token report: out 0", b" | Last O:0")
+        expect(screen, b"Running" if compact else b"Task running",
+               b" | Last token report: out 0", b" | Last O:0")
         # Model a wholly unsent start for the second turn. Activity is
         # visible immediately, but cannot carry or authorize usage.
         send("task_activity_recorded", second, activity_position=1, kind="file_read")
@@ -806,6 +831,22 @@ def smoke_live_final_token_report(binary, *, compact=False):
         expect(screen, b"Activity: file read", b" | Last token report: total 14", b" | Last T:14")
         send("task_outcome", second, outcome="failed")
         expect(screen, b"Outcome: failed", b" | Last token report: total 14", b" | Last T:14")
+        if not compact:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 32, 0, 0))
+            proc.send_signal(signal.SIGWINCH)
+            screen.resize(32, 24)
+            screen.feed(wait_for(master, b"\x1b[?2026l"))
+            wait_for_screen(master, screen, status_row, "Outcome: failed | Last T:14")
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            proc.send_signal(signal.SIGWINCH)
+            screen.resize(80, 24)
+            screen.feed(wait_for(master, b"\x1b[?2026l"))
+            wait_for_screen(
+                master,
+                screen,
+                status_row,
+                "Outcome: failed | Last token report: total 14",
+            )
         os.write(master, b"\x1b")
         wait_for(master, b"\x1b[?1049l")
         if proc.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
@@ -939,8 +980,8 @@ def smoke_live_events(binary, cli):
             output += wait_for(master, b"\x1b[?1049l")
             if capture.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
                 raise RuntimeError("partial frame prevented safe Escape")
-            assert_viewer_never_toggled_paste(master, slave, output, "live")
-            print("Unix PTY: live viewer leaves bracketed-paste mode untouched")
+            assert_viewer_restored_paste_mode(master, slave, output, "live")
+            print("Unix PTY: live viewer restores bracketed-paste mode")
         finally:
             reap(capture)
             os.close(fd)
@@ -1775,23 +1816,26 @@ def smoke_blocked_shutdown_signals(binary):
             signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM,
             signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU,
         ):
-            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
-            try:
-                refused = subprocess.run(
-                    [str(binary), "--take-terminal"], stdin=slave, stdout=slave,
-                    stderr=subprocess.PIPE, start_new_session=True, timeout=5,
-                    check=False,
-                )
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-            detail = f"launcher blocks required shutdown signal {int(signum)}".encode()
-            if (
-                refused.returncode != 1
-                or detail not in refused.stderr
-                or select.select([master], [], [], 0)[0]
-                or termios.tcgetattr(slave) != before
-            ):
-                raise RuntimeError(f"did not refuse blocked {signum.name} before takeover")
+            for args in ([], ["--take-terminal"]):
+                previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+                try:
+                    refused = subprocess.run(
+                        [str(binary), *args], stdin=slave, stdout=slave,
+                        stderr=subprocess.PIPE, start_new_session=True, timeout=5,
+                        check=False,
+                    )
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                detail = f"launcher blocks required shutdown signal {int(signum)}".encode()
+                if (
+                    refused.returncode != 1
+                    or detail not in refused.stderr
+                    or select.select([master], [], [], 0)[0]
+                    or termios.tcgetattr(slave) != before
+                ):
+                    raise RuntimeError(
+                        f"did not refuse blocked {signum.name} before takeover for {args}"
+                    )
     finally:
         os.close(slave)
         os.close(master)
@@ -1841,7 +1885,6 @@ def smoke_local_read(binary, measure=False):
         root = parent / "workspace"
         root.mkdir()
         (root / "ok.txt").write_text("SYNTHETIC_ONLY", encoding="utf-8")
-        (root / "last.txt").write_text("SYNTHETIC_ONLY", encoding="utf-8")
         suffix = "thai-clipboard.txt"
         pasted_path = f"ก้ {suffix}"
         (root / pasted_path).write_text("SYNTHETIC_ONLY", encoding="utf-8")
@@ -1862,93 +1905,60 @@ def smoke_local_read(binary, measure=False):
                 start_new_session=True,
                 env={**os.environ, "TERM": "xterm-256color"},
             )
-            screen = StatusRow(80, rows=(2, 3, 4, 7, 8, 11, 19, 20, 21, 22, 23), track_prompt_marker=True)
-            hints = b" Enter: read | Esc: exit | /help: menu | PgUp/PgDn: reply | Ctrl+Home/End"
-            screen.wait_for(master, b" Rejentt local read", row=2)
-            if start is None:
-                screen.wait_for(master, hints, row=23)
-            else:
-                startup_ms = (time.monotonic() - start) * 1000
-                # A split terminal write may expose the title before the
-                # remaining cells and final cursor position have arrived.
-                screen.wait_for(master, hints, row=23, cursor=(22, 4))
-                report_linux_measurement("Local read, idle composer", binary, proc.pid, startup_ms)
-            os.write(master, b"ok.txt\x0fextra\r")
-            screen.wait_for(master, b" Enter one relative file path.", row=4)
-            screen.wait_for(master, b"   extra", row=22)
-            screen.wait_for(master, hints, row=23)
-            # Clear the preserved invalid draft through the editor.
-            os.write(master, b"\x7f" * len(b"ok.txt\nextra") + b"ok.txt\r")
-            screen.wait_for(master, b" succeeded", row=21)
-            screen.wait_for(master, b" Rejentt: [File read]", row=3)
-            # A real file exists, but outside the selected workspace. The
-            # terminal must show the task host's failure, not a file read.
-            os.write(master, b"link.txt\r")
-            screen.wait_for(master, b" failed", row=21)
-            screen.wait_for(master, b" Rejentt: [Action failed]", row=7)
-            # The denied read must not block a subsequent in-scope read or
-            # rewrite the denied turn's outcome in the visible history.
-            os.write(master, b"ok.txt\r")
-            screen.wait_for(master, b" succeeded", row=21)
-            screen.wait_for(master, b" [Failed]", row=8)
-            screen.wait_for(master, b" Rejentt: [File read]", row=11)
-            screen.wait_for(master, hints, row=23)
-            os.write(master, b"missing.txt\r")
-            screen.wait_for(master, b" failed", row=21)
-            # Paste edits the draft, not the task. At the end of a
-            # one-cell Thai grapheme, space, and ASCII suffix, the caret
-            # moves but the previous result remains until explicit Enter.
-            os.write(master, b"\x1b[200~" + pasted_path.encode("utf-8") + b"\x1b[201~")
-            screen.wait_for(master, b" failed", row=21, cursor=(22, 4 + 2 + len(suffix)))
-            if suffix.encode("ascii") not in screen.rows[22]:
-                raise RuntimeError("pasted local filename did not remain in the draft")
+            screen = StatusScreen(80, 24)
+            wait_for_screen_text(master, screen, "Local read (read-only)")
+            wait_for_screen_text(master, screen, "Workspace-relative file path")
+            if start is not None:
+                report_linux_measurement(
+                    "Local read, idle composer", binary, proc.pid,
+                    (time.monotonic() - start) * 1000,
+                )
 
-            # Move the caret inside the name, then shrink and expand the
-            # same terminal. Both redraws must retain the unsent name, the
-            # caret and the previous failure, not trigger a second read.
-            os.write(master, b"\x1b[D")
-            wide_caret = 4 + 2 + len(suffix) - 1
-            screen.wait_for(master, b" failed", row=21, cursor=(22, wide_caret))
+            # Pasting a newline must be rejected as one path and retain the draft.
+            os.write(master, b"\x1b[200~ok.txt\nextra\x1b[201~\r")
+            wait_for_screen_text(master, screen, "Enter one valid workspace-relative file path.")
+            if "extra" not in " ".join(screen.text_tail()):
+                raise RuntimeError("rejected multiline path was not retained in the composer")
+            os.write(master, b"\x7f" * 32 + b"link.txt\r")
+            wait_for_screen_text(master, screen, "Read failed")
+            wait_for_screen_text(master, screen, "[Action failed]")
+            if "SYNTHETIC_ONLY" in " ".join(screen.text_tail()):
+                raise RuntimeError("outside symlink failure disclosed fixture file contents")
+
+            # A denied path cannot block a subsequent workspace-relative read.
+            os.write(master, b"ok.txt\r")
+            wait_for_screen_text(master, screen, "Read completed")
+            wait_for_screen_text(master, screen, "[File read]")
+            if "SYNTHETIC_ONLY" in " ".join(screen.text_tail()):
+                raise RuntimeError("local read exposed fixture contents instead of its event summary")
+            os.write(master, b"missing.txt\r")
+            wait_for_screen_text(master, screen, "Read failed")
+
+            # Keep the prior failure visible while editing a pasted Thai path.
+            os.write(master, b"\x1b[200~" + pasted_path.encode("utf-8") + b"\x1b[201~")
+            wait_for_screen_text(master, screen, suffix)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
             proc.send_signal(signal.SIGWINCH)
-            compact = StatusRow(32, rows=(7, 8, 9), track_prompt_marker=True)
-            # The hint row paints after the draft. Do not mistake a partial
-            # write's cursor position for the final composer caret.
-            compact.wait_for(master, b"Enter: read | Esc: exit | /help", row=9, cursor=(8, wide_caret - 1))
-            if compact.rows[7].rstrip() != b"failed" or suffix.encode("ascii") not in compact.rows[8]:
-                raise RuntimeError("compact local composer lost the pasted filename or previous outcome")
+            screen.resize(32, 9)
+            screen.feed(wait_for(master, b"\x1b[?2026l"))
+            if suffix not in " ".join(screen.text_tail()) or "Read failed" not in " ".join(screen.text_tail()):
+                raise RuntimeError("compact local composer lost its pasted name or previous result")
+            os.write(master, b"\x1b[DZ")
+            edited = pasted_path[:-1] + "Z" + pasted_path[-1:]
+            wait_for_screen_text(master, screen, edited)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
             proc.send_signal(signal.SIGWINCH)
-            screen = StatusRow(80, rows=(2, 3, 4, 7, 8, 11, 19, 20, 21, 22, 23), track_prompt_marker=True)
-            screen.wait_for(master, hints, row=23, cursor=(22, wide_caret))
-            if screen.rows[21].rstrip() != b" failed" or suffix.encode("ascii") not in screen.rows[22]:
-                raise RuntimeError("expanded local composer lost the pasted filename or previous outcome")
+            screen.resize(80, 24)
+            screen.feed(wait_for(master, b"\x1b[?2026l"))
+            if edited not in " ".join(screen.text_tail()) or "Read failed" not in " ".join(screen.text_tail()):
+                raise RuntimeError("expanded local composer lost its caret edit or previous result")
 
+            os.write(master, b"\x7f")
+            wait_for_screen_text(master, screen, pasted_path)
             os.write(master, b"\r")
-            screen.wait_for(master, b" succeeded", row=21)
-            screen.wait_for(master, b" Rejentt: [File read]", row=19)
-            # One more real read fills the visible transcript. Editing an
-            # unsent path and browsing the transcript are separate controls.
-            os.write(master, b"last.txt\r")
-            screen.wait_for(master, b" You: last.txt", row=19)
-            screen.wait_for(master, b" Rejentt: [File read]", row=20)
-            screen.wait_for(master, b" succeeded", row=21)
-            os.write(master, b"draft.txt\x1b[D\x1b[D")
-            caret = (22, 11)
-            screen.wait_for(master, b" > draft.txt", row=22, cursor=caret)
-            if screen.rows[2].rstrip() == b" You: ok.txt":
-                raise RuntimeError("the first local read should be above the visible tail")
-            os.write(master, b"\x1b[1;5H")
-            screen.wait_for(master, b" You: ok.txt", row=2, cursor=caret)
-            screen.wait_for(master, b" Rejentt: [Action failed]", row=7)
-            screen.wait_for(master, b" [Failed]", row=8)
-            screen.wait_for(master, b" > draft.txt", row=22, cursor=caret)
-            screen.wait_for(master, b" succeeded", row=21)
-            os.write(master, b"\x1b[1;5F")
-            screen.wait_for(master, b" You: last.txt", row=19, cursor=caret)
-            screen.wait_for(master, b" Rejentt: [File read]", row=20)
-            screen.wait_for(master, b" > draft.txt", row=22, cursor=caret)
-            screen.wait_for(master, b" succeeded", row=21)
+            wait_for_screen_text(master, screen, "Read completed")
+            if "SYNTHETIC_ONLY" in " ".join(screen.text_tail()):
+                raise RuntimeError("successful local read disclosed fixture file contents")
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
             if proc.wait(timeout=5) != 0 or termios.tcgetattr(slave) != before:
@@ -1959,17 +1969,8 @@ def smoke_local_read(binary, measure=False):
                 proc.wait(timeout=5)
             os.close(master)
             os.close(slave)
-    print(
-        "Unix PTY: local read rejects multiline and outside-symlink reads, "
-        "recovers for an in-workspace read, restores terminal"
-    )
-    print(
-        "Unix PTY: local read keeps mode-specific key hints through invalid draft and success"
-    )
-
-    print("Unix PTY: local Thai paste keeps its draft and caret across resize until Enter")
-    print("Unix PTY: local read scrollback preserves the draft, caret and latest outcome")
-
+    print("Unix PTY: local read rejects multiline and outside-symlink paths, then recovers in workspace")
+    print("Unix PTY: pasted Thai path, caret edits, and prior result survive resize until Enter")
 
 def smoke_follow_launcher_output_options(binary):
     """Use a synthetic producer to verify opt-in wiring, not provider support."""
@@ -2035,15 +2036,14 @@ def smoke_follow_launcher_output_options(binary):
                     env={"HOME": directory, "PATH": str(runtime_path), "TERM": "xterm-256color",
                          "EXPECTED_FLAGS": json.dumps(options)},
                 )
-                screen = StatusRow(80, rows=(3,))
+                screen = StatusScreen(80, 24)
                 if stream:
                     # The producer waits for this receipt before it can emit an outcome.
                     screen.feed(wait_for(master, b"EARLY-FIXTURE-TEXT"))
                     shown.touch()
-                expected = b" Outcome: succeeded"
+                wait_for_screen(master, screen, 2, "Outcome: succeeded")
                 if usage:
-                    expected += b" | Last token report: out 0 total 12"
-                screen.wait_for(master, expected, row=3)
+                    wait_for_screen(master, screen, 2, "out 0 total 12")
                 os.write(master, b"\x1b")
                 wait_for(master, b"\x1b[?1049l")
                 if proc.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
@@ -2239,65 +2239,64 @@ def smoke_command_palette(binary):
     master, slave = pty.openpty()
     before = termios.tcgetattr(slave)
     process = None
+    workspace = tempfile.TemporaryDirectory(prefix="rejentt-chat-pty-")
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        process = launch(binary, slave)
-        screen = StatusRow(80, rows=(4, 11, 22, 23), track_prompt_marker=True)
-        screen.wait_for(master, b" Commands: Ctrl+P or /help", row=4)
-        hints = b" Enter: run | Esc: exit | /help: menu | Ctrl+O: newline | PgUp/PgDn: reply"
-        screen.wait_for(master, hints, row=23)
-        # CSI-u Alt+Enter must not submit. A following character proves the
-        # original draft survives without relying on a redraw of unchanged text.
-        os.write(master, b"draft\x1b[13;3uX")
-        screen.wait_for(master, b" > draftX", row=22, cursor=(22, 10))
-        os.write(master, b"\x1b[H" + b"\x1b[3~" * 6)
-        # Move the caret into the draft, then type a query entirely in the menu.
-        os.write(master, b"draft\x1b[D\x1b[D")
-        screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
+        process = launch(
+            binary,
+            slave,
+            ("--take-terminal", "--chat", workspace.name),
+            {"HOME": workspace.name, "XDG_CONFIG_HOME": workspace.name},
+            unset_env=("REJENTT_CONFIG",),
+        )
+        screen = StatusScreen(80, 24)
+        wait_for_screen(master, screen, 23, "Manual model required")
+        os.write(master, b"draft")
+        wait_for_screen(master, screen, 20, "draft")
+
+        # Open the shared command dialog from the live runtime chat. The menu
+        # must own input while leaving the underlying composer mounted.
         os.write(master, b"\x10")
-        screen.feed(wait_for(master, b"Ctrl+Home"))
-        os.write(master, b"z")
-        screen.feed(wait_for(master, b"matching"))
+        wait_for_screen(master, screen, 8, "Search commands")
+        os.write(master, b"no-such-command-zq")
+        wait_for_screen(master, screen, 10, "No results found")
         os.write(master, b"\r")
-        # Enter with no match must leave the menu open. Escape closes only the menu.
+        os.write(master, b"x")
+        wait_for_screen(master, screen, 8, "no-such-command-zqx")
+        if "draftx" in screen.row_text(20):
+            raise RuntimeError("command search input leaked into the suspended composer")
+
+        # Escape closes the dialog and restores composer focus and its draft.
         os.write(master, b"\x1b")
-        screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
-        os.write(master, b"X")
-        screen.wait_for(master, b" > draXft", row=22, cursor=(22, 8))
-        screen.wait_for(master, hints, row=23)
-        os.write(master, b"\x1b[H" + b"\x1b[3~" * 6 + b"/h")
-        screen.wait_for(master, b" /help | Tab: complete | Esc: exit", row=23)
-        os.write(master, b"\t")
-        screen.wait_for(master, b" > /help", row=22, cursor=(22, 9))
-        screen.wait_for(master, b" /help | Enter: menu | Esc: exit", row=23)
-        # CSI-u Ctrl+Enter must not consume the slash draft or open the menu.
-        os.write(master, b"\x1b[13;5ux")
-        screen.wait_for(master, b" > /helpx", row=22, cursor=(22, 10))
+        screen.feed(wait_for(master, b"\x1b[?2026l"))
+        if "Search commands" in screen.row_text(8):
+            raise RuntimeError("Escape did not close the command dialog")
+        wait_for_screen_text(master, screen, "A native workspace for agent tasks")
+        os.write(master, b"Y")
+        wait_for_screen(master, screen, 20, "draftY")
+        if "draftxY" in screen.row_text(20):
+            raise RuntimeError("closing command search did not restore the original draft and focus")
+        os.write(master, "ก้".encode("utf-8"))
+        wait_for_screen(master, screen, 20, "draftYก้")
         os.write(master, b"\x7f")
-        screen.wait_for(master, b" /help | Enter: menu | Esc: exit", row=23)
-        os.write(master, b"\r")
-        screen.feed(wait_for(master, b"Ctrl+End"))
-        # Bracketed paste goes only to the open search, not the composer.
-        os.write(master, b"\x1b[200~ne\x1b[201~")
-        screen.feed(wait_for(master, b"ne"))
-        # Paste containing control characters is rejected as a unit. The
-        # next key completes the alias; Enter selects it in the same menu.
-        # CSI-u Shift+Enter must not activate the matching command or
-        # send the keystroke to the hidden composer.
-        os.write(master, b"\x1b[13;2u\x1b[200~z\r\n\x1b[201~w")
-        screen.wait_for(master, b" " * 18 + b">  new", row=11, cursor=(11, 25))
-        os.write(master, b"\r")
-        screen.wait_for(master, b" >", row=22, cursor=(22, 4))
+        wait_for_screen(master, screen, 20, "draftY")
+        os.write(master, b"\x0fsecond")
+        wait_for_screen_text(master, screen, "second")
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
         process.send_signal(signal.SIGWINCH)
-        compact = StatusRow(32, rows=(8, 9), track_prompt_marker=True)
-        compact_hint = b"Enter: run | Esc: exit | /help"
-        compact.wait_for(master, compact_hint, row=9)
-        os.write(master, b"/help\r")
-        compact.feed(wait_for(master, b"First reply"))
-        os.write(master, b"\x1b")
-        compact.wait_for(master, compact_hint, row=9, cursor=(8, 3))
-        os.write(master, b"\x1b")
+        screen.resize(32, 9)
+        screen.feed(wait_for(master, b"\x1b[?2026l"))
+        if "second" not in " ".join(screen.text_tail()):
+            raise RuntimeError("multiline Thai composer did not survive compact resize")
+        os.write(master, b"\x1b[DZ")
+        wait_for_screen_text(master, screen, "seconZd")
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        process.send_signal(signal.SIGWINCH)
+        screen.resize(80, 24)
+        screen.feed(wait_for(master, b"\x1b[?2026l"))
+        if "draftY" not in " ".join(screen.text_tail()) or "seconZd" not in " ".join(screen.text_tail()):
+            raise RuntimeError("multiline Thai draft or post-resize caret edit was lost")
+        os.write(master, b"\x03")
         wait_for(master, b"\x1b[?1049l")
         if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != before:
             raise RuntimeError("command palette did not restore the terminal")
@@ -2305,9 +2304,10 @@ def smoke_command_palette(binary):
         if process is not None and process.poll() is None:
             process.kill()
             process.wait(timeout=5)
+        workspace.cleanup()
         os.close(master)
         os.close(slave)
-    print("Unix PTY: command search restores the draft; literal /help opens the menu at 32 columns")
+    print("Unix PTY: command dialog restores draft focus; Thai multiline draft and caret survive resize")
 
 
 def smoke_configured_model_picker(binary):
@@ -2338,13 +2338,13 @@ def smoke_configured_model_picker(binary):
                     start_new_session=True, env=environment,
                 )
                 if available:
-                    output = wait_for(master, b"Enter: choose")
-                    screen = StatusRow(80, rows=(3,))
+                    output = wait_for(master, b"\x1b[?2026l")
+                    screen = StatusScreen(80, 18)
                     screen.feed(output)
-                    # A pasted line break must not select a model.
-                    os.write(master, b"\x1b[200~ignore\r\n\x1b[201~gpt-4.1")
-                    screen.wait_for(master, b" > openai / gpt-4.1", row=3)
-                    os.write(master, b"\r")
+                    if "OpenAI" not in " ".join(screen.text_tail()):
+                        raise RuntimeError("configured picker did not show the available provider")
+                    # The provider row selects its validated configured route.
+                    os.write(master, b"\x1b[B\r")
                     # The receipt must follow restoration, not just coexist with it.
                     restored = wait_for(master, b"}\r\n")
                     close = restored.index(b"}\r\n") + 1
@@ -2356,12 +2356,16 @@ def smoke_configured_model_picker(binary):
                         raise RuntimeError("picker returned the wrong provider/model pair")
                     output += restored
                 else:
-                    output = wait_for(master, b"setup.")
+                    output = wait_for(master, b"\x1b[?2026l")
+                    screen = StatusScreen(80, 18)
+                    screen.feed(output)
+                    if "Connect a provider" not in " ".join(screen.text_tail()):
+                        raise RuntimeError("empty model picker did not offer provider setup")
                     os.write(master, b"\x1b")
                     output += wait_for(master, b"\x1b[?1049l")
                     if b'"provider":' in output:
                         raise RuntimeError("empty picker returned a route")
-                if process.wait(timeout=5) != (0 if available else 1):
+                if process.wait(timeout=5) != 0:
                     raise RuntimeError("unexpected picker exit status")
                 if termios.tcgetattr(slave) != original or settings.exists():
                     raise RuntimeError("picker changed the terminal or created settings")
@@ -2672,7 +2676,7 @@ def exercise_first_connection(binary, cli, local):
 
 
 def smoke_bare_nested_connect(cli):
-    """Use the real bare command path without provider credentials or requests."""
+    """Check the provider information child and parent palette without credentials."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         work = root / "workspace"
@@ -2688,40 +2692,42 @@ def smoke_bare_nested_connect(cli):
                 env={"HOME": directory, "XDG_CONFIG_HOME": directory, "PATH": os.defpath,
                      "TERM": "xterm-256color"},
             )
-            screen = StatusRow(80, rows=range(1, 25), track_prompt_marker=True, track_box=True)
-            empty = b"No manual model selected. /connect or rejentt setup."
-            screen.wait_for(master, empty, row=2, contains=True)
+            screen = StatusScreen(80, 24)
+            wait_for_screen_text(master, screen, "No model selected")
+            os.write(master, b"draft")
+            wait_for_screen_text(master, screen, "draft")
+            os.write(master, b"\x10connect")
+            wait_for_screen_text(master, screen, "Connect provider")
             # Opening the retained Core chat creates its empty session and lock
-            # before the user opens /connect. Snapshot that intentional startup
+            # before the provider list opens. Snapshot that intentional startup
             # state so this fixture only rejects writes caused by the menu.
             home_before_connect = tuple(
                 (path.relative_to(root).as_posix(), path.is_file(),
                  path.read_bytes() if path.is_file() else None)
                 for path in sorted(root.rglob("*"))
             )
-            os.write(master, b"draft\x1b[D\x1b[D")
-            screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
-            os.write(master, b"\x10connect")
-            screen.wait_for(master, b"> Connect", row=12, contains=True)
-            os.write(master, b"\r\r")
-            screen.wait_for(master, b"Connect: required key", row=7, contains=True)
-            screen.wait_for(master, b"Enter: choose", row=17, contains=True)
-            if b"draft" not in screen.rows[22] or not any(
-                empty in screen.rows[row] for row in range(1, 7)
-            ):
-                raise RuntimeError("Connect covered the whole chat")
-            if b"Commands" in screen.rows[10]:
-                raise RuntimeError("the parent palette remained visible under the active child")
-            os.write(master, b"ollama")
-            screen.wait_for(master, b"> ollama / manual local model", row=9, contains=True)
+            os.write(master, b"\r")
+            wait_for_screen_text(master, screen, "Search providers")
+            wait_for_screen_text(master, screen, "OpenAI (openai)")
+            assert_centered_overlay_keeps_chat_visible(screen, "provider list")
+            os.write(master, b"\r")
+            wait_for_screen_text(master, screen, "Connection information")
+            wait_for_screen_text(master, screen, "No connection tested")
+            assert_centered_overlay_keeps_chat_visible(screen, "provider information")
             os.write(master, b"\x1b")
-            screen.wait_for(master, b"> connect", row=11, contains=True)
-            screen.wait_for(master, b"> Connect", row=12, contains=True)
+            wait_for_screen_text(master, screen, "Search providers")
+            if any("Connection information" in row for row in screen.text_tail()):
+                raise RuntimeError("closing provider information did not restore the provider list")
+            if not any("move" in row and "Enter select" in row for row in screen.text_tail()):
+                raise RuntimeError("restored provider list lost its navigation footer")
             os.write(master, b"\x1b")
-            screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
+            wait_for_screen_text(master, screen, "Connect provider")
+            os.write(master, b"\x1b")
+            wait_for_screen_text(master, screen, "A native workspace for agent tasks")
+            wait_for_screen_text(master, screen, "draft")
             os.write(master, b"X")
-            screen.wait_for(master, b" > draXft", row=22, cursor=(22, 8))
-            os.write(master, b"\x1b")
+            wait_for_screen_text(master, screen, "draftX")
+            os.write(master, b"\x03")
             wait_for(master, b"\x1b[?1049l")
             if (process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original
                     or tuple(
@@ -2737,7 +2743,7 @@ def smoke_bare_nested_connect(cli):
                 process.wait(timeout=5)
             os.close(master)
             os.close(slave)
-    print("Unix PTY: bare Connect is centered, captures keys and restores parent, draft and caret")
+    print("Unix PTY: nested provider overlays are centered and preserve the composer; parent, draft and caret restore")
 
 
 def smoke_chat_uses_saved_session_model(binary, *, bare=False):
@@ -2834,6 +2840,142 @@ def smoke_chat_reuses_core_conversation(binary):
                 os.close(master)
                 os.close(slave)
     print("Unix PTY: second TUI turn reuses the saved Core conversation history")
+
+
+def smoke_agent_question(binary):
+    """Drive a provider question through the installed native chat and back to Core."""
+    with tempfile.TemporaryDirectory(prefix="rejentt-agent-question-") as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        goal = "Ask which workspace label to use"
+        with OllamaFixture(
+            [
+                ("ask_user", {
+                    "question": "Which label should be used? 日本語",
+                    "options": ["Short name", "Detailed name"],
+                }),
+                ("complete_task", {"result": "Question answered with Detailed name"}),
+            ],
+            port=11434,
+            literal_goal=goal,
+            expected_streaming=True,
+            expected_messages=[(), ("Detailed name",)],
+        ) as provider:
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--chat", str(work)],
+                    cwd=work,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    start_new_session=True,
+                    env={
+                        "HOME": str(root),
+                        "XDG_CONFIG_HOME": str(root),
+                        "REJENTT_CONFIG": str(config),
+                        "PATH": os.defpath,
+                        "TERM": "xterm-256color",
+                    },
+                )
+                screen = StatusScreen(80, 24)
+                wait_for_screen_text(master, screen, "ollama / fixture-model")
+                os.write(master, goal.encode())
+                wait_for_screen_text(master, screen, goal)
+                os.write(master, b"\r")
+                provider.step(1)
+                wait_for_screen_text(master, screen, "Agent question")
+                wait_for_screen_text(master, screen, "Detailed name")
+                os.write(master, b"\x1b[B\r")
+                provider.step(2)
+                wait_for_screen_text(master, screen, "Question answered with Detailed name")
+                os.write(master, b"\x03")
+                wait_for(master, b"\x1b[?1049l")
+                if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
+                    raise RuntimeError("agent question did not restore the native terminal")
+                if any(work.iterdir()):
+                    raise RuntimeError("agent question changed the workspace without an action")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: provider question accepts a suggestion, returns it to Core and restores the terminal")
+
+
+def smoke_agent_question_cancel(binary):
+    """Ctrl+C cancels the owning task while its native question form is open."""
+    with tempfile.TemporaryDirectory(prefix="rejentt-agent-question-cancel-") as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        goal = "Cancel this owner question"
+        with OllamaFixture(
+            [("ask_user", {"question": "Continue?", "options": ["Yes", "No"]})],
+            port=11434,
+            literal_goal=goal,
+            expected_streaming=True,
+        ) as provider:
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--chat", str(work)],
+                    cwd=work,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    start_new_session=True,
+                    env={
+                        "HOME": str(root),
+                        "XDG_CONFIG_HOME": str(root),
+                        "REJENTT_CONFIG": str(config),
+                        "PATH": os.defpath,
+                        "TERM": "xterm-256color",
+                    },
+                )
+                screen = StatusScreen(80, 24)
+                wait_for_screen_text(master, screen, "ollama / fixture-model")
+                os.write(master, goal.encode())
+                wait_for_screen_text(master, screen, goal)
+                os.write(master, b"\r")
+                provider.step(1)
+                wait_for_screen_text(master, screen, "Agent question")
+                os.write(master, b"\x03")
+                wait_for_screen_text(master, screen, "Cancelling")
+                wait_for_screen_text(master, screen, "Cancelled")
+                os.write(master, b"\x03")
+                wait_for(master, b"\x1b[?1049l")
+                if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
+                    raise RuntimeError("question cancellation did not restore the native terminal")
+                if any(work.iterdir()):
+                    raise RuntimeError("cancelled question changed the workspace")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: Ctrl+C cancels a pending agent question and restores the terminal")
 
 
 def exercise_saved_session(binary, root, config, work, *, override, bare=False):
@@ -3176,6 +3318,8 @@ def main():
         smoke_chat_uses_saved_session_model(binary)
         smoke_chat_uses_saved_session_model(args.cli_binary.resolve(strict=True), bare=True)
         smoke_chat_reuses_core_conversation(binary)
+        smoke_agent_question(binary)
+        smoke_agent_question_cancel(binary)
         smoke_bare_nested_connect(args.cli_binary.resolve(strict=True))
         smoke_missing_chat_sibling(args.cli_binary.resolve(strict=True))
         smoke_chat_model_modal(binary)

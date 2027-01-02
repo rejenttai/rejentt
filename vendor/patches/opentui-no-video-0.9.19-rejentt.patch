@@ -1,0 +1,242 @@
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs
+index e2a9080e..f198aa82 100644
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs
+@@ -384,8 +384,8 @@ impl Host {
+             ["TMUX", "STY", "ZELLIJ"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+         let size = fit(term::size()?, options.context.render_cells_max);
+         fit_renderer(&session, size, &options)?;
+-        let terminal = Terminal::open()?;
+         let signals = Signals::install()?;
++        let terminal = Terminal::open()?;
+         let restore =
+             Rc::new(Restore { session: session.clone(), terminal: RefCell::new(terminal), done: Cell::new(false) });
+         install_panic_hook();
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs
+index 53daf575..d3686083 100644
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs
+@@ -22,6 +22,14 @@ use windows as os;
+ pub use os::{Signals, Terminal, Waker, read, size, stop_process};
+ pub(crate) use os::{WakePipe, restore_stderr, wait, wait_wakes, wait_writable};
+ 
++/// Returns and clears the Unix signal that ended the most recent local terminal session.
++///
++/// Applications that need conventional signal exit statuses can call this after `App::run` has restored the terminal.
++#[cfg(unix)]
++pub fn take_termination_signal() -> Option<i32> {
++    unix::take_termination_signal()
++}
++
+ /// A process signal the host reacts to. Windows reports console control events and window size changes as these;
+ /// it has no job control, so it never reports [`Signal::Suspend`] or [`Signal::Continue`].
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs
+index bada846e..eea16fb9 100644
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs
+@@ -324,21 +324,28 @@ fn drain(fd: RawFd, mut each: impl FnMut(u8)) {
+     }
+ }
+ 
+-const SIGNALS: [(libc::c_int, Signal); 6] = [
++const SIGNALS: [(libc::c_int, Signal); 9] = [
+     (libc::SIGWINCH, Signal::Resize),
+     (libc::SIGINT, Signal::Interrupt),
++    (libc::SIGQUIT, Signal::Terminate),
+     (libc::SIGTERM, Signal::Terminate),
+     (libc::SIGHUP, Signal::Hangup),
+-    (libc::SIGTSTP, Signal::Suspend),
++    (libc::SIGTSTP, Signal::Terminate),
++    (libc::SIGTTIN, Signal::Terminate),
++    (libc::SIGTTOU, Signal::Terminate),
+     (libc::SIGCONT, Signal::Continue),
+ ];
+ 
+ static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
++static LAST_TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
+ 
+ extern "C" fn on_signal(signal: libc::c_int) {
+-    // Only async-signal-safe work here: one write, preserving errno.
++    // Only async-signal-safe work here: a lock-free atomic store and one write, preserving errno.
+     unsafe {
+         let errno = *errno_location();
++        if signal != libc::SIGWINCH && signal != libc::SIGCONT {
++            LAST_TERMINATION_SIGNAL.store(signal, Ordering::Relaxed);
++        }
+         let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
+         if fd >= 0 {
+             let byte = signal as u8;
+@@ -372,6 +379,7 @@ impl Signals {
+         if SIGNAL_PIPE.compare_exchange(-1, write.as_raw_fd(), Ordering::AcqRel, Ordering::Acquire).is_err() {
+             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "terminal signal handlers are already installed"));
+         }
++        LAST_TERMINATION_SIGNAL.store(0, Ordering::Release);
+         let mut signals = Self { read, write, previous: Vec::new() };
+         for (signal, _) in SIGNALS {
+             let previous = install(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t)?;
+@@ -394,6 +402,13 @@ impl Signals {
+     }
+ }
+ 
++pub fn take_termination_signal() -> Option<i32> {
++    match LAST_TERMINATION_SIGNAL.swap(0, Ordering::AcqRel) {
++        0 => None,
++        signal => Some(signal),
++    }
++}
++
+ impl Drop for Signals {
+     fn drop(&mut self) {
+         for (signal, previous) in self.previous.drain(..).rev() {
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/windows.rs
+@@ -28,6 +28,8 @@
+ };
+ use windows_sys::core::BOOL;
+ 
++const VK_MENU: u16 = 0x12;
++
+ fn check(result: BOOL) -> io::Result<()> {
+     if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+ }
+@@ -179,8 +181,10 @@
+                 let key = unsafe { record.Event.KeyEvent };
+                 let unit = unsafe { key.uChar.UnicodeChar };
+                 // Translated sequences arrive as characters without a key code, NUL included; a zero character
+-                // with a key code is a key with no text, such as Shift alone.
+-                if key.bKeyDown == 0 || (unit == 0 && key.wVirtualKeyCode != 0) {
++                // with a key code is a key with no text, such as Shift alone. Windows commits Alt-code text on
++                // the Alt key-up record, so keep that one text-bearing release as a press for the shared parser.
++                let alt_code = key.bKeyDown == 0 && key.wVirtualKeyCode == VK_MENU && unit != 0;
++                if (key.bKeyDown == 0 && !alt_code) || (unit == 0 && key.wVirtualKeyCode != 0) {
+                     continue;
+                 }
+                 let repeat = usize::from(key.wRepeatCount.max(1)).min(room - units.len());
+@@ -531,4 +535,26 @@
+     }
+ 
+     #[test]
++    fn alt_code_release_delivers_committed_unicode_without_replaying_keyups() {
++        let _guard = DECODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        let records = [
++            key(true, 'ก' as u16, 0, 1),
++            key(false, 'ก' as u16, 0, 1),
++            key(false, '้' as u16, VK_MENU, 1),
++        ];
++        assert_eq!(decode(&records), "ก้".as_bytes());
++        assert_eq!(decode(&[key(false, 'a' as u16, 0x41, 1)]), b"");
++    }
++
++    #[test]
++    fn alt_code_release_pairs_supplementary_unicode() {
++        let _guard = DECODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        let units: Vec<u16> = "😀".encode_utf16().collect();
++        assert_eq!(
++            decode(&[key(false, units[0], VK_MENU, 1), key(false, units[1], VK_MENU, 1)]),
++            "😀".as_bytes()
++        );
++    }
++
++    #[test]
+     fn size_records_raise_resize_and_signals_drain_once() -> io::Result<()> {
+
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/widget/editor.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/widget/editor.rs
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/widget/editor.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/widget/editor.rs
+@@ -279,6 +279,8 @@
+     held: Cell<bool>,
+     /// A rule command left the cursor outside the atomic marks since the step or edit began, so it needs no check.
+     settled: Cell<bool>,
++    /// A Unicode grapheme started at document end, so following combining input can re-anchor after cursor settling.
++    unicode_end_anchor: Cell<bool>,
+     cursor_options: Cell<EditorOptions>,
+     pub on_cursor: Callbacks<(u32, u32)>,
+     filetype: RefCell<Option<String>>,
+@@ -331,6 +333,7 @@
+             tracking: Cell::new(false),
+             held: Cell::new(false),
+             settled: Cell::new(false),
++            unicode_end_anchor: Cell::new(false),
+             cursor_options: Cell::new(EditorOptions { color: theme.cursor, ..Default::default() }),
+             on_cursor: Callbacks::default(),
+             filetype: RefCell::new(None),
+@@ -406,10 +409,21 @@
+         self.report(self.buffer.info()).map_or((0, 0, 0), |info| (info.cursor.0, info.cursor.1, info.cursor_offset))
+     }
+ 
++    /// Whether the cursor is at the end of the document, where a Unicode insertion can safely be reanchored.
++    fn cursor_at_buffer_end(&self) -> bool {
++        let Some(info) = self.report(self.buffer.info()) else { return false };
++        info.cursor.0.saturating_add(1) == info.line_count
++            && self
++                .report(self.buffer.position(EditQuery::EndOfLine))
++                .flatten()
++                .is_some_and(|end| (end.row, end.col) == info.cursor)
++    }
++
+     /// Replaces the text without undo history, then moves the cursor to the end.
+     pub fn set_text(&self, text: &str) {
+         // The replacement removes all current text.
+         let text = self.limit(&self.accepted(text), usize::MAX);
++        self.unicode_end_anchor.set(false);
+         self.clear_selection_state();
+         self.report(self.buffer.set_text(&text, false));
+         self.goto_buffer_end();
+@@ -846,6 +860,7 @@
+ 
+     /// Moves the cursor to a document offset, outside any atomic mark, and clears the selection.
+     pub fn set_cursor_offset(&self, offset: u32) {
++        self.unicode_end_anchor.set(false);
+         let before = self.cursor().2;
+         self.clear_selection_state();
+         self.report(self.buffer.command(EditCommand::CursorOffset(offset)));
+@@ -942,9 +957,22 @@
+         let (row, col, _) = self.cursor();
+         let action = self.keymap.borrow().get(key);
+         if let Some(action) = action {
++            self.unicode_end_anchor.set(false);
+             self.tracked(|| self.run(cx, action));
+         } else if let Some(character) = key.text() {
+-            self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
++            if character.is_ascii() {
++                self.unicode_end_anchor.set(false);
++                self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
++            } else {
++                let reanchor = self.unicode_end_anchor.get() || self.cursor_at_buffer_end();
++                self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
++                if reanchor && self.epoch() != before {
++                    self.goto_buffer_end();
++                    self.unicode_end_anchor.set(true);
++                } else {
++                    self.unicode_end_anchor.set(false);
++                }
++            }
+         } else {
+             return false;
+         }
+@@ -954,6 +982,7 @@
+     }
+ 
+     fn paste(&self, cx: &mut Cx<'_>, text: &str) -> bool {
++        self.unicode_end_anchor.set(false);
+         let before = self.epoch();
+         let (row, col, _) = self.cursor();
+         // As Core's handlePaste: whole escape sequences go, C1 forms included, then control characters but tab, LF
+@@ -969,6 +998,7 @@
+     }
+ 
+     fn mouse(&self, _cx: &mut Cx<'_>, event: &MouseEvent) -> bool {
++        self.unicode_end_anchor.set(false);
+         match event.kind {
+             MouseEventKind::ScrollUp => self.scroll(-1),
+             MouseEventKind::ScrollDown => self.scroll(1),
+@@ -983,6 +1013,7 @@
+ 
+     /// Mouse selections move the cursor to their focus, as Core's do.
+     fn select(&self, selection: Option<&SelectionUpdate>) -> bool {
++        self.unicode_end_anchor.set(false);
+         self.anchor.set(None);
+         let (row, col, _) = self.cursor();
+         // A cursor the pointer left inside a mark stays until the press's handlers have seen it, then goes to the

@@ -120,6 +120,7 @@ fn gemini_generate_content_uses_native_schema_api_key_and_one_bounded_action() {
             "managed_connect_read_only_exec",
             "exec_command",
             "write_stdin",
+            "ask_user",
             "complete_task"
         ]
     );

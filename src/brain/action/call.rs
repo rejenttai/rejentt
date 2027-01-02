@@ -2,9 +2,24 @@ use super::super::errors::ModelError;
 use super::super::limits::{MAX_READ_RANGE_LINES, MAX_SEARCH_QUERY_BYTES};
 use super::super::tool_set::AdvertisedToolNames;
 use super::{checked_arguments, path_argument, positive_integer, string_argument};
-use crate::contracts::goal_turn::WorkspaceAction;
+use crate::contracts::goal_turn::{
+    AgentQuestionRequest, WorkspaceAction, MAX_AGENT_QUESTION_BYTES, MAX_AGENT_QUESTION_OPTIONS,
+    MAX_AGENT_QUESTION_OPTION_BYTES,
+};
 use crate::tools::MAX_PATCH_BYTES;
 use serde_json::Value;
+
+fn is_question_display_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
 
 pub(crate) fn action_from_call(
     name: &str,
@@ -418,6 +433,61 @@ pub(crate) fn action_from_call(
             Ok(WorkspaceAction::ApplyPatch {
                 path: path_argument(arguments, "path")?,
                 patch: patch.to_owned(),
+            })
+        }
+        "ask_user" => {
+            let arguments = checked_arguments(arguments, &["question", "options"], &["question"])?;
+            let question = string_argument(arguments, "question")?;
+            if question.trim().is_empty()
+                || question.len() > MAX_AGENT_QUESTION_BYTES
+                || question.chars().any(|character| {
+                    (character.is_control() && character != '\n')
+                        || is_question_display_control(character)
+                })
+            {
+                return Err(ModelError::InvalidArguments(
+                    "question must be nonempty, bounded text without terminal or bidi formatting controls",
+                ));
+            }
+            let options = arguments
+                .get("options")
+                .map(|value| {
+                    let values = value.as_array().ok_or(ModelError::InvalidArguments(
+                        "options must be an array of strings",
+                    ))?;
+                    if values.len() > MAX_AGENT_QUESTION_OPTIONS {
+                        return Err(ModelError::InvalidArguments(
+                            "options must contain at most 8 items",
+                        ));
+                    }
+                    values
+                        .iter()
+                        .map(|value| {
+                            let option = value.as_str().ok_or(ModelError::InvalidArguments(
+                                "options must contain strings",
+                            ))?;
+                            if option.trim().is_empty()
+                                || option.len() > MAX_AGENT_QUESTION_OPTION_BYTES
+                                || option.chars().any(|character| {
+                                    character.is_control()
+                                        || is_question_display_control(character)
+                                })
+                            {
+                                return Err(ModelError::InvalidArguments(
+                                    "each option must be nonempty bounded text without terminal or bidi formatting controls",
+                                ));
+                            }
+                            Ok(option.to_owned())
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            Ok(WorkspaceAction::AskUser {
+                request: AgentQuestionRequest {
+                    question: question.to_owned(),
+                    options,
+                },
             })
         }
         "complete_task" => {

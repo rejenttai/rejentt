@@ -11,8 +11,8 @@ use crate::brain::ModelDecisionSource;
 use crate::contracts::goal_turn::{task_cancellation_requested, DecisionSelection};
 use crate::harness::context::semantic::ActiveContext;
 use crate::harness::execution::{
-    run_goal_turn_with_budget_and_permission_gate, run_observed_permission_turn,
-    workspace_action_name, ActionPermissionGate, GoalTurnResult,
+    run_goal_turn_with_budget_and_question_prompt, run_observed_permission_turn,
+    workspace_action_name, ActionPermissionGate, AgentQuestionPrompt, GoalTurnResult,
 };
 use crate::harness::recovery::prepare_checkpoint_for_pause;
 use crate::harness::verification::reconcile_task_state;
@@ -33,7 +33,7 @@ use output::{
     model_usage_diagnostic, record_output_error, write_stream_event, write_usage_stream_event,
 };
 
-pub(super) struct TaskTurnOptions<'a> {
+pub(super) struct TaskTurnOptions<'a, 'question> {
     pub(super) task_id: uuid::Uuid,
     pub(super) goal: &'a str,
     pub(super) pending_chat_context: Option<super::PendingChatContext<'a>>,
@@ -53,6 +53,7 @@ pub(super) struct TaskTurnOptions<'a> {
     pub(super) frontend_progress: bool,
     pub(super) usage_snapshots: bool,
     pub(super) frontend_answers: bool,
+    pub(super) question_prompt: Option<&'question mut AgentQuestionPrompt<'question>>,
 }
 
 pub(super) struct TaskTurnSources<'a> {
@@ -72,12 +73,12 @@ pub(super) struct TaskTurnRun {
     pub(super) usage_delivery_error: Option<io::Error>,
 }
 
-pub(super) fn run_task_turns(
+pub(super) fn run_task_turns<'a, 'question>(
     session: &mut TaskSession,
     mut reader: BufReader<&mut dyn Read>,
     writers: &mut TaskOutput<'_>,
     permission_gate: &mut ActionPermissionGate<'_>,
-    options: TaskTurnOptions<'_>,
+    options: TaskTurnOptions<'a, 'question>,
     sources: TaskTurnSources<'_>,
 ) -> io::Result<TaskTurnRun> {
     let TaskTurnOptions {
@@ -100,6 +101,7 @@ pub(super) fn run_task_turns(
         frontend_progress,
         usage_snapshots,
         frontend_answers,
+        mut question_prompt,
     } = options;
     let TaskTurnSources {
         mut turn_id,
@@ -810,6 +812,7 @@ pub(super) fn run_task_turns(
                         max_actions - actions_taken,
                         &mut decision_source,
                         permission_gate,
+                        question_prompt.as_deref_mut(),
                         &mut |observation| {
                             let mut delivery = delivery.borrow_mut();
                             let (writers, seq, damaged, delivery_error) = &mut *delivery;
@@ -828,7 +831,7 @@ pub(super) fn run_task_turns(
                         owner_tool_output.then_some(&mut output),
                     )
                 } else {
-                    run_goal_turn_with_budget_and_permission_gate(
+                    run_goal_turn_with_budget_and_question_prompt(
                         session,
                         task_id,
                         turn_id,
@@ -836,6 +839,7 @@ pub(super) fn run_task_turns(
                         max_actions - actions_taken,
                         &mut decision_source,
                         permission_gate,
+                        question_prompt.as_deref_mut(),
                     )
                 }
                 .map_err(io::Error::other)?
@@ -1517,6 +1521,7 @@ mod text_stream_tests {
                     frontend_progress: true,
                     usage_snapshots: true,
                     frontend_answers: false,
+                    question_prompt: None,
                 },
                 TaskTurnSources {
                     turn_id,
@@ -1820,6 +1825,7 @@ mod text_stream_tests {
                     frontend_progress: outputs.frontend_progress,
                     usage_snapshots: outputs.frontend_progress,
                     frontend_answers: outputs.frontend_progress,
+                    question_prompt: None,
                 },
                 TaskTurnSources {
                     turn_id,
@@ -2454,7 +2460,7 @@ mod text_stream_tests {
             .map(|line| serde_json::from_str(line).expect("JSONL envelope"))
             .collect();
 
-        assert_eq!(events[0]["version"], 1);
+        assert_eq!(events[0]["version"], 2);
         assert_eq!(events[0]["sequence"], 1);
         assert_eq!(events[0]["type"], "text_delta");
         assert_eq!(events[0]["item_id"], "decision-1");
@@ -2581,6 +2587,7 @@ mod text_stream_tests {
                     frontend_progress: false,
                     usage_snapshots: false,
                     frontend_answers: false,
+                    question_prompt: None,
                     usage_route: None,
                 },
                 TaskTurnSources {

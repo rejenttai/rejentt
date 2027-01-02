@@ -1,5 +1,6 @@
 use super::*;
 use crate::tools::{encode_workspace_path, FileIdentity, WorkspaceRoot};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read};
@@ -17,8 +18,10 @@ pub const MAX_TASK_SESSION_CHECKPOINT_BYTES: usize = 1024 * 1024;
 const CHAT_CHECKPOINT_MAGIC: &[u8] = b"REJENTT_CHAT_V1\n";
 const MAX_CHAT_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
-const TASK_SESSION_CHECKPOINT_VERSION: u32 = 3;
+const TASK_SESSION_CHECKPOINT_VERSION: u32 = 5;
 const MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION: u32 = 1;
+const CHAT_CHECKPOINT_VERSION: u32 = 5;
+const MIN_SUPPORTED_CHAT_CHECKPOINT_VERSION: u32 = 3;
 
 /// A checkpoint could not be exported or did not describe a valid restorable session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,6 +87,47 @@ struct CheckpointSession {
     version: u32,
     session_id: String,
     tasks: Vec<CheckpointTask>,
+}
+
+struct CheckpointVersion(u32);
+
+impl<'de> Deserialize<'de> for CheckpointVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CheckpointVersionVisitor;
+
+        impl<'de> Visitor<'de> for CheckpointVersionVisitor {
+            type Value = CheckpointVersion;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a checkpoint object with one version field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut version = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "version" {
+                        if version.is_some() {
+                            return Err(serde::de::Error::duplicate_field("version"));
+                        }
+                        version = Some(map.next_value::<u32>()?);
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                version
+                    .map(CheckpointVersion)
+                    .ok_or_else(|| serde::de::Error::missing_field("version"))
+            }
+        }
+
+        deserializer.deserialize_map(CheckpointVersionVisitor)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -387,6 +431,7 @@ enum CheckpointActivitySummary {
     },
     Completed,
     ExtensionCompleted,
+    AgentQuestion,
     Continued,
     BudgetExhausted {
         actions: usize,
@@ -451,6 +496,7 @@ impl From<TurnActivitySummary> for CheckpointActivitySummary {
             }
             TurnActivitySummary::Completed => Self::Completed,
             TurnActivitySummary::ExtensionCompleted => Self::ExtensionCompleted,
+            TurnActivitySummary::AgentQuestion => Self::AgentQuestion,
             TurnActivitySummary::Continued => Self::Continued,
             TurnActivitySummary::BudgetExhausted { actions } => Self::BudgetExhausted { actions },
             TurnActivitySummary::Cancelled => Self::Cancelled,
@@ -515,6 +561,7 @@ impl From<CheckpointActivitySummary> for TurnActivitySummary {
             }
             CheckpointActivitySummary::Completed => Self::Completed,
             CheckpointActivitySummary::ExtensionCompleted => Self::ExtensionCompleted,
+            CheckpointActivitySummary::AgentQuestion => Self::AgentQuestion,
             CheckpointActivitySummary::Continued => Self::Continued,
             CheckpointActivitySummary::BudgetExhausted { actions } => {
                 Self::BudgetExhausted { actions }
@@ -640,7 +687,7 @@ impl TaskSession {
     pub(crate) fn export_chat_checkpoint(&self, mut writer: impl io::Write) -> io::Result<()> {
         writer.write_all(CHAT_CHECKPOINT_MAGIC)?;
         let header = ChatCheckpointHeader {
-            version: TASK_SESSION_CHECKPOINT_VERSION,
+            version: CHAT_CHECKPOINT_VERSION,
             session_id: self.id.to_string(),
             task_count: self.tasks.len(),
             unresolved_process_lifetime: self.unresolved_retained_process_lifetime(),
@@ -678,7 +725,9 @@ impl TaskSession {
         }
         let header: ChatCheckpointHeader =
             read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?;
-        if header.version != TASK_SESSION_CHECKPOINT_VERSION {
+        if !(MIN_SUPPORTED_CHAT_CHECKPOINT_VERSION..=CHAT_CHECKPOINT_VERSION)
+            .contains(&header.version)
+        {
             return Err(invalid_chat_record());
         }
         let mut tasks = Vec::new();
@@ -716,7 +765,9 @@ impl TaskSession {
             }
             let header: ChatCheckpointHeader =
                 read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?;
-            if header.version != TASK_SESSION_CHECKPOINT_VERSION {
+            if !(MIN_SUPPORTED_CHAT_CHECKPOINT_VERSION..=CHAT_CHECKPOINT_VERSION)
+                .contains(&header.version)
+            {
                 return Err(invalid_chat_record());
             }
             let mut identity = None;
@@ -962,11 +1013,21 @@ fn read_chat_record<T: serde::de::DeserializeOwned>(
         .map_err(|_| invalid_chat_record())
 }
 
-// Numeric usage belongs to private owner chat records, not portable v3
+// Numeric usage belongs to private owner chat records, not portable v4
 // lifecycle checkpoints. Do not let an import assert provider-reported counts.
 fn decode_portable_checkpoint(
     bytes: &[u8],
 ) -> Result<CheckpointSession, TaskSessionCheckpointError> {
+    // Inspect only the version first, then deserialize the original bytes so
+    // duplicate fields remain visible to the strict checkpoint structs.
+    let version: CheckpointVersion =
+        serde_json::from_slice(bytes).map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
+    let version = version.0;
+    if !(MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION..=TASK_SESSION_CHECKPOINT_VERSION)
+        .contains(&version)
+    {
+        return Err(TaskSessionCheckpointError::UnsupportedVersion { version });
+    }
     let checkpoint: CheckpointSession =
         serde_json::from_slice(bytes).map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
     if checkpoint

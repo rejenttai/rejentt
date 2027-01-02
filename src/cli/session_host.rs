@@ -821,6 +821,10 @@ pub type TuiActionApproval<'a> = crate::harness::execution::PermissionPrompt<'a>
 /// name, the callback can receive process execution requests as well as edits.
 pub type TuiBuildApproval<'a> = TuiActionApproval<'a>;
 
+/// A separate presentation callback for provider-requested owner input.
+/// It does not approve or authorize any workspace action.
+pub type TuiAgentQuestionPrompt<'a> = crate::harness::execution::AgentQuestionPrompt<'a>;
+
 pub fn run_tui_work_mode_message_events(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -1221,6 +1225,7 @@ pub fn run_chat_session_message_events(
         },
         true,
         None,
+        None,
         false,
         false,
         None,
@@ -1312,6 +1317,7 @@ fn run_chat_session_access_internal<'approval>(
         access,
         workspace_reads_only,
         approval,
+        None,
         false,
         false,
         None,
@@ -1375,6 +1381,7 @@ pub fn run_chat_session_owner_presentation_events<'approval>(
         access,
         access.effective_sandbox() == TuiSandboxScope::ReadOnly,
         approval,
+        None,
         true,
         owner_presentation,
         None,
@@ -1453,6 +1460,37 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
     authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
+    run_retained_tui_streaming_message_events_with_question(
+        workspace,
+        chat,
+        route,
+        goal,
+        access,
+        reasoning,
+        cancellation,
+        approval,
+        None,
+        authorization,
+        deliver,
+    )
+}
+
+/// The retained native-chat path with a host-owned question form callback.
+#[cfg(feature = "interactive-host")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_retained_tui_streaming_message_events_with_question<'approval, 'question>(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    question: Option<&'question mut TuiAgentQuestionPrompt<'question>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
     run_retained_tui_streaming_internal(
         workspace,
         chat,
@@ -1462,6 +1500,7 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
         reasoning,
         cancellation,
         approval,
+        question,
         authorization,
         deliver,
     )
@@ -1469,7 +1508,7 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
 
 #[cfg(feature = "interactive-host")]
 #[allow(clippy::too_many_arguments)]
-fn run_retained_tui_streaming_internal<'approval>(
+fn run_retained_tui_streaming_internal<'approval, 'question>(
     workspace: &LocalReadWorkspace,
     chat: &mut super::ChatSession,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -1478,6 +1517,7 @@ fn run_retained_tui_streaming_internal<'approval>(
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    question: Option<&'question mut TuiAgentQuestionPrompt<'question>>,
     authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
@@ -1518,6 +1558,7 @@ fn run_retained_tui_streaming_internal<'approval>(
         access,
         access.effective_sandbox() == TuiSandboxScope::ReadOnly,
         approval,
+        question,
         true,
         true,
         reasoning,
@@ -1528,7 +1569,7 @@ fn run_retained_tui_streaming_internal<'approval>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_chat_session_message_events_internal<'approval>(
+fn run_chat_session_message_events_internal<'approval, 'question>(
     chat: &mut super::ChatSession,
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
@@ -1537,6 +1578,7 @@ fn run_chat_session_message_events_internal<'approval>(
     access: TuiTurnAccess,
     workspace_reads_only: bool,
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    question: Option<&'question mut TuiAgentQuestionPrompt<'question>>,
     allow_catalog: bool,
     stream_answers: bool,
     reasoning: Option<bool>,
@@ -1622,6 +1664,7 @@ fn run_chat_session_message_events_internal<'approval>(
         },
         workspace_reads_only,
         approval,
+        question,
         profile_source,
         reasoning,
         frontend_answers,

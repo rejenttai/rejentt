@@ -6,6 +6,7 @@ checks as smoke-opentui-entrypoint.py. Never targets a user's model or chat.
 """
 import argparse
 from contextlib import redirect_stdout
+import errno
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import termios
 from time import monotonic
 
 from tui_loopback_fixture import OllamaFixture
+from tui_terminal_screen import StatusScreen
 
 
 def cpu_rss():
@@ -64,8 +66,54 @@ def marker(i):
     return f"settled-{hashlib.sha256(str(i).encode()).hexdigest()[:12]}"
 
 
+def marker_text(marker):
+    return marker if isinstance(marker, str) else marker.decode("utf-8")
+
+
 def check(binary, mode, turns, size, helpers):
-    native_terminal, read_until = helpers
+    native_terminal, _ = helpers
+    screen = StatusScreen(140, 44)
+
+    def read_until(fd, data, marker, timeout=12):
+        raw_marker = isinstance(marker, bytes) and marker.startswith(b"\x1b")
+        start = len(data)
+        text = marker_text(marker)
+        after_revision = screen.revision
+
+        def reached():
+            if raw_marker:
+                return marker in data[start:]
+            return screen.find_fresh(text, after_revision, allow_wrap=True) is not None
+
+        deadline = monotonic() + timeout
+        while not reached() and monotonic() < deadline:
+            remaining = deadline - monotonic()
+            if not select.select([fd], [], [], remaining)[0]:
+                break
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
+            screen.feed(chunk)
+            if len(data) > 2 * 1024 * 1024:
+                raise RuntimeError("unexpected PTY output volume")
+        if not reached():
+            raise AssertionError(
+                f"missing visible {marker!r}; terminal rows={screen.text_tail()!r}"
+            )
+
+    def visible(marker):
+        text = marker_text(marker)
+        return any(
+            text in "".join(cell[0] for cell in line)
+            for line in screen.rendered_lines(allow_wrap=True)
+        )
+
     count = turns if mode in ("long", "scroll") else 1
     prefix = "native qualification line\n"
     payload = (prefix * (1 + size // len(prefix)))[:size] + "\n" if mode == "large" else ""
@@ -110,21 +158,22 @@ def check(binary, mode, turns, size, helpers):
                         if mode == "stream":
                             def observe_before_settlement():
                                 read_until(fd, data, marker(i).encode(), timeout=3)
-                                if b"Worked for" in data:
+                                if visible("Worked for"):
                                     raise RuntimeError("premature settlement")
                                 termios.tcsetwinsize(fd, (32, 90))
+                                screen.resize(90, 32)
                                 data.clear()
                             provider.after_stream_item = observe_before_settlement
                         provider.step(i + 1)
                         # Ordinary native turns can also display provisional output.
                         # Require authoritative settlement before the next submission.
                         read_until(fd, data, b"Worked for")
-                        if mode != "stream" and marker(i).encode() not in data:
+                        if not visible(marker(i)):
                             read_until(fd, data, marker(i).encode())
                     except (AssertionError, RuntimeError) as cause:
                         raise RuntimeError(
                             f"{mode}: public result tail not verified on turn {i + 1}; "
-                            f"{provider.request_count} task requests accepted"
+                            f"{provider.request_count} task requests accepted: {cause}"
                         ) from cause
                     elapsed = (monotonic() - begin) * 1000
                     worst_latency = max(worst_latency, elapsed)
@@ -136,16 +185,18 @@ def check(binary, mode, turns, size, helpers):
                 end_usage = cpu_rss()
                 if mode == "scroll":
                     # Read historical rows via *ordinary* PageUp/PageDown. Each
-                    # match uses fresh PTY output, never a cached startup frame.
+                    # match checks the emulated terminal's current visible cells,
+                    # not a PTY byte delta that may omit cells moved by scrolling.
                     # Settle before scrolling, then shrink to force many seams.
                     termios.tcsetwinsize(fd, (20, 92))
+                    screen.resize(92, 20)
                     draft = b"unsent-scroll-draft"
                     os.write(fd, draft)
                     read_until(fd, bytearray(), draft)
                     for key, expected in ((b"\x1b[5~", marker(0)), (b"\x1b[6~", marker(count - 1))):
                         until = monotonic() + 20
                         frames = bytearray()
-                        while expected.encode() not in frames and monotonic() < until:
+                        while not visible(expected) and monotonic() < until:
                             os.write(fd, key)
                             # Render/flush one key at a time; no flood of key
                             # input while the terminal is applying new geometry.
@@ -154,10 +205,20 @@ def check(binary, mode, turns, size, helpers):
                                 if not chunk:
                                     raise RuntimeError("PTY closed during history traversal")
                                 frames.extend(chunk)
+                                screen.feed(chunk)
                                 if len(frames) > 2 * 1024 * 1024:
                                     raise RuntimeError("unexpected history traversal volume")
-                        if expected.encode() not in frames:
-                            raise RuntimeError("continuous scroll did not reach its expected row")
+                        if not visible(expected):
+                            observed = [
+                                index for index in range(count)
+                                if visible(marker(index))
+                            ]
+                            raise RuntimeError(
+                                "continuous scroll did not reach row "
+                                f"{expected} after key {key.hex()} "
+                                f"({len(frames)} terminal bytes captured; "
+                                f"observed rows {observed})"
+                            )
                 if provider.request_count != count:
                     raise AssertionError("provider request count differs from completed turns")
                 os.write(fd, b"\x03")

@@ -328,8 +328,10 @@ impl Ollama {
 
 const SESSION: &str = "rejentt.session-rpc.v1";
 const EVENTS: &str = "rejentt.live-events.v1";
+const EVENTS_V2: &str = "rejentt.live-events.v2";
 const APPROVAL: &str = "rejentt.approval.v1";
 const HISTORY: &str = "rejentt.task-history.v1";
+const HISTORY_V2: &str = "rejentt.task-history.v2";
 
 fn req(id: u64, method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
@@ -420,6 +422,24 @@ fn task_outcome(server: &mut Server, invocation: &Value, expected: &str) {
             && frame["params"]["event"]["type"] == "task_outcome"
     });
     assert_eq!(outcome["params"]["event"]["outcome"], expected, "{outcome}");
+}
+
+#[test]
+#[cfg(unix)]
+fn installed_session_rpc_negotiates_v2_event_and_history_contracts() {
+    let _fixture_lock = FIXTURE_LOCK.lock().unwrap();
+    let fixture = Ollama::new();
+    let mut server = launch(&fixture, "read", &[EVENTS_V2, HISTORY_V2]);
+    let (thread, epoch) = new_thread(&mut server);
+    let page = result(server.reply(req(
+        3,
+        "event/read",
+        json!({
+            "thread_id":thread,"epoch":epoch,"after":0,"limit":1,
+        }),
+    )));
+    assert_eq!(page["events"], json!([]));
+    assert_eq!(page["next"], 0);
 }
 
 fn await_tool_progress(server: &mut Server, thread: &Value, epoch: &Value, invocation: &Value) {

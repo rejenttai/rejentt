@@ -279,6 +279,8 @@ pub(crate) struct EditorCore {
     held: Cell<bool>,
     /// A rule command left the cursor outside the atomic marks since the step or edit began, so it needs no check.
     settled: Cell<bool>,
+    /// A Unicode grapheme started at document end, so following combining input can re-anchor after cursor settling.
+    unicode_end_anchor: Cell<bool>,
     cursor_options: Cell<EditorOptions>,
     pub on_cursor: Callbacks<(u32, u32)>,
     filetype: RefCell<Option<String>>,
@@ -331,6 +333,7 @@ impl EditorCore {
             tracking: Cell::new(false),
             held: Cell::new(false),
             settled: Cell::new(false),
+            unicode_end_anchor: Cell::new(false),
             cursor_options: Cell::new(EditorOptions { color: theme.cursor, ..Default::default() }),
             on_cursor: Callbacks::default(),
             filetype: RefCell::new(None),
@@ -406,10 +409,21 @@ impl EditorCore {
         self.report(self.buffer.info()).map_or((0, 0, 0), |info| (info.cursor.0, info.cursor.1, info.cursor_offset))
     }
 
+    /// Whether the cursor is at the end of the document, where a Unicode insertion can safely be reanchored.
+    fn cursor_at_buffer_end(&self) -> bool {
+        let Some(info) = self.report(self.buffer.info()) else { return false };
+        info.cursor.0.saturating_add(1) == info.line_count
+            && self
+                .report(self.buffer.position(EditQuery::EndOfLine))
+                .flatten()
+                .is_some_and(|end| (end.row, end.col) == info.cursor)
+    }
+
     /// Replaces the text without undo history, then moves the cursor to the end.
     pub fn set_text(&self, text: &str) {
         // The replacement removes all current text.
         let text = self.limit(&self.accepted(text), usize::MAX);
+        self.unicode_end_anchor.set(false);
         self.clear_selection_state();
         self.report(self.buffer.set_text(&text, false));
         self.goto_buffer_end();
@@ -846,6 +860,7 @@ impl EditorCore {
 
     /// Moves the cursor to a document offset, outside any atomic mark, and clears the selection.
     pub fn set_cursor_offset(&self, offset: u32) {
+        self.unicode_end_anchor.set(false);
         let before = self.cursor().2;
         self.clear_selection_state();
         self.report(self.buffer.command(EditCommand::CursorOffset(offset)));
@@ -942,9 +957,22 @@ impl Behavior for EditorCore {
         let (row, col, _) = self.cursor();
         let action = self.keymap.borrow().get(key);
         if let Some(action) = action {
+            self.unicode_end_anchor.set(false);
             self.tracked(|| self.run(cx, action));
         } else if let Some(character) = key.text() {
-            self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
+            if character.is_ascii() {
+                self.unicode_end_anchor.set(false);
+                self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
+            } else {
+                let reanchor = self.unicode_end_anchor.get() || self.cursor_at_buffer_end();
+                self.tracked(|| self.insert(character.encode_utf8(&mut [0u8; 4])));
+                if reanchor && self.epoch() != before {
+                    self.goto_buffer_end();
+                    self.unicode_end_anchor.set(true);
+                } else {
+                    self.unicode_end_anchor.set(false);
+                }
+            }
         } else {
             return false;
         }
@@ -954,6 +982,7 @@ impl Behavior for EditorCore {
     }
 
     fn paste(&self, cx: &mut Cx<'_>, text: &str) -> bool {
+        self.unicode_end_anchor.set(false);
         let before = self.epoch();
         let (row, col, _) = self.cursor();
         // As Core's handlePaste: whole escape sequences go, C1 forms included, then control characters but tab, LF
@@ -969,6 +998,7 @@ impl Behavior for EditorCore {
     }
 
     fn mouse(&self, _cx: &mut Cx<'_>, event: &MouseEvent) -> bool {
+        self.unicode_end_anchor.set(false);
         match event.kind {
             MouseEventKind::ScrollUp => self.scroll(-1),
             MouseEventKind::ScrollDown => self.scroll(1),
@@ -983,6 +1013,7 @@ impl Behavior for EditorCore {
 
     /// Mouse selections move the cursor to their focus, as Core's do.
     fn select(&self, selection: Option<&SelectionUpdate>) -> bool {
+        self.unicode_end_anchor.set(false);
         self.anchor.set(None);
         let (row, col, _) = self.cursor();
         // A cursor the pointer left inside a mark stays until the press's handlers have seen it, then goes to the

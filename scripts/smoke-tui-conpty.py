@@ -2,7 +2,6 @@
 """Exercise installed OpenTUI preview and chat using Windows' native pseudoconsole APIs."""
 
 import argparse
-import codecs
 import ctypes as C
 from ctypes import wintypes as W
 from contextlib import ExitStack
@@ -15,9 +14,9 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
-from unicodedata import combining, east_asian_width
 
 from tui_loopback_fixture import OllamaFixture
+from tui_terminal_screen import StatusScreen
 
 TIMEOUT = 12
 CHUNK = 4096
@@ -124,196 +123,6 @@ def require(value):
 def hresult(value):
     if value < 0:
         raise RuntimeError(f"ConPTY API failed: HRESULT 0x{value & 0xffffffff:08x}")
-
-
-class StatusScreen:
-    """Replay visible cells so a cursor skip can retain an unchanged letter."""
-
-    control = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[78=>]")
-
-    # A painted cell carries (text, revision, preceding right-edge revision).
-    # The third field is nonzero only when this cell was painted by autowrap.
-    empty = (" ", 0, 0)
-
-    def __init__(self, cols, rows):
-        self.cols, self.rows = cols, rows
-        self.r = self.c = 1
-        self.autowrap = True
-        self.saved = (1, 1)
-        self.top, self.bottom = 1, rows
-        self.revision = 0
-        self.cells = {}
-        self.pending = ""
-        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
-
-    def resize(self, cols, rows):
-        if self.bottom == self.rows:
-            self.bottom = rows
-        self.cols, self.rows = cols, rows
-        self.r = min(self.r, rows)
-        self.c = min(self.c, cols)
-        self.cells = {(r, c): cell for (r, c), cell in self.cells.items()
-                      if r <= rows and c <= cols}
-
-    def scroll(self, lines):
-        cells = {}
-        for (r, c), cell in self.cells.items():
-            if self.top <= r <= self.bottom:
-                new = r - lines
-                if self.top <= new <= self.bottom:
-                    cells[new, c] = cell
-            else:
-                cells[r, c] = cell
-        self.cells = cells
-
-    def linefeed(self):
-        if self.r == self.bottom:
-            self.scroll(1)
-        else:
-            self.r = min(self.rows, self.r + 1)
-        self.c = min(self.c, self.cols)
-
-    def feed(self, data):
-        text = self.pending + self.decoder.decode(data)
-        self.pending = ""
-        i = 0
-        while i < len(text):
-            ch = text[i]
-            i += 1
-            if ch == "\x1b":
-                match = self.control.match(text, i - 1)
-                if match is None:
-                    self.pending = text[i - 1:]
-                    if len(self.pending) > 1024:
-                        raise AssertionError("unexpected unbounded console control sequence")
-                    return
-                i = match.end()
-                params, _, final = match.groups()
-                if final is None:
-                    if match[0] == "\x1b7":
-                        self.saved = self.r, self.c
-                    elif match[0] == "\x1b8":
-                        self.r, self.c = self.saved
-                    continue
-                if final in "HfABCDGdeEFa`" and re.fullmatch(r"[0-9;]*", params):
-                    args = [int(arg or "0") or 1 for arg in params.split(";")]
-                    n = args[0]
-                    if final in "Hf":
-                        self.r, self.c = n, args[1] if len(args) > 1 else 1
-                    elif final == "A":
-                        self.r -= n
-                    elif final in "Be":
-                        self.r += n
-                    elif final in "Ca":
-                        self.c += n
-                    elif final == "D":
-                        self.c -= n
-                    elif final in "G`":
-                        self.c = n
-                    elif final == "E":
-                        self.r, self.c = self.r + n, 1
-                    elif final == "F":
-                        self.r, self.c = self.r - n, 1
-                    else:
-                        self.r = n
-                    self.r = max(1, min(self.r, self.rows))
-                    self.c = max(1, min(self.c, self.cols))
-                if final == "s" and not params:
-                    self.saved = self.r, self.c
-                elif final == "u" and not params:
-                    self.r, self.c = self.saved
-                elif final in "hl" and params == "?7":
-                    self.autowrap = final == "h"
-                    self.c = min(self.c, self.cols)
-                elif final in "ST" and re.fullmatch(r"[0-9]*", params):
-                    n = int(params or "0") or 1
-                    self.scroll(n if final == "S" else -n)
-                elif final == "r" and re.fullmatch(r"[0-9;]*", params):
-                    bounds = params.split(";")
-                    top = int(bounds[0] or "1") or 1
-                    bottom = (int(bounds[1] or "0") or self.rows) if len(bounds) > 1 else self.rows
-                    if 1 <= top < bottom <= self.rows:
-                        self.top, self.bottom = top, bottom
-                        self.r = self.c = 1
-                if final in "hl" and params == "?1049":
-                    self.cells.clear()
-                    self.top, self.bottom = 1, self.rows
-                    self.r = self.c = 1
-                elif final == "J" and params in ("", "0", "1", "2"):
-                    if params == "2":
-                        self.cells.clear()
-                    elif params == "1":
-                        self.cells = {key: val for key, val in self.cells.items()
-                                      if key > (self.r, self.c)}
-                    else:
-                        self.cells = {key: val for key, val in self.cells.items()
-                                      if key < (self.r, self.c)}
-                if final in "KX" and re.fullmatch(r"[0-9]*", params):
-                    n = int(params or "0")
-                    start = 1 if final == "K" and n in (1, 2) else self.c
-                    end = min(self.cols, self.c + max(n, 1) - 1) if final == "X" else (
-                        self.c if n == 1 else self.cols)
-                    for c in range(start, end + 1):
-                        self.cells.pop((self.r, c), None)
-            elif ch == "\r":
-                self.c = 1
-            elif ch in "\n\v\f":
-                self.linefeed()
-            elif ch == "\b":
-                self.c = max(1, self.c - 1)
-            elif ch == "\t":
-                self.c = min(self.cols, ((self.c - 1) // 8 + 1) * 8 + 1)
-            elif combining(ch):
-                cell = self.cells.get((self.r, self.c - 1))
-                if cell is not None:
-                    self.revision += 1
-                    self.cells[self.r, self.c - 1] = (cell[0] + ch, self.revision, cell[2])
-            elif ch.isprintable():
-                wrap_from = 0
-                width = 2 if east_asian_width(ch) in ("W", "F") else 1
-                if self.c + width - 1 > self.cols:
-                    if self.autowrap:
-                        if self.c > self.cols:
-                            wrap_from = self.cells.get((self.r, self.cols), self.empty)[1]
-                        self.c = 1
-                        self.linefeed()
-                    else:
-                        self.c = max(1, self.cols - width + 1)
-                self.revision += 1
-                self.cells[self.r, self.c] = (ch, self.revision, wrap_from)
-                if width == 2:
-                    self.cells.pop((self.r, self.c + 1), None)
-                self.c += width
-
-    def text_tail(self):
-        lines = [
-            "".join(self.cells.get((r, c), self.empty)[0] for c in range(1, self.cols + 1)).rstrip()
-            for r in range(1, self.rows + 1)
-        ]
-        return [line for line in lines if line.strip()][-12:]
-
-    def rendered_lines(self, allow_wrap):
-        line = []
-        for r in range(1, self.rows + 1):
-            row = [self.cells.get((r, c), self.empty) for c in range(1, self.cols + 1)]
-            # Only join a real soft wrap whose two boundary cells still exist.
-            # A newline, cursor jump, erase or repaint must not join unrelated rows.
-            if line and not (allow_wrap and row[0][2] and row[0][2] == line[-1][1]):
-                yield line
-                line = []
-            line.extend(row)
-        if line:
-            yield line
-
-    def find_fresh(self, marker, after, *, allow_wrap=False):
-        for line in self.rendered_lines(allow_wrap):
-            text = "".join(ch for ch, _, _ in line)
-            revisions = [rev for ch, rev, _ in line for _ in ch]
-            for match in re.finditer(re.escape(marker), text):
-                revision = max(revisions[match.start():match.end()])
-                if revision > after:
-                    return revision
-        return None
 
 
 class Output:
@@ -602,6 +411,50 @@ def exercise_session_chat(c):
         raise AssertionError("Windows interactive chat did not exit after Ctrl+C")
 
 
+def exercise_command_dialog(c):
+    c.output.expect(b"Workspace captured", allow_wrap=True)
+    c.write(b"draft")
+    c.output.expect(b"draft", allow_cursor_visibility=True)
+    # Qualify the same grapheme deletion in the composer before any overlay.
+    # If this passes and the identical sequence fails after Escape below, the
+    # regression is in focus restoration or the post-dialog layout lifecycle.
+    c.write(b"Y")
+    c.output.expect(b"draftY", allow_cursor_visibility=True)
+    c.write("ก้".encode("utf-8"))
+    c.output.expect("draftYก้".encode("utf-8"), allow_cursor_visibility=True)
+    c.write(b"\x7f")
+    c.output.expect(b"draftY", allow_cursor_visibility=True)
+    c.write(b"\x10")
+    c.output.expect(b"Search commands", allow_wrap=True)
+    c.write(b"no-such-command-zq")
+    c.output.expect(b"No results found", allow_wrap=True)
+    c.write(b"\r")
+    c.write(b"x")
+    c.output.expect(b"no-such-command-zqx", allow_cursor_visibility=True)
+    c.write(b"\x1b")
+    # HomeScreen's intro is covered by the centered modal. Its full text being
+    # freshly visible proves that Escape restored the underlying surface.
+    c.output.expect(b"A native workspace for agent tasks", allow_wrap=True)
+    c.write(b"Z")
+    c.output.expect(b"draftYZ", allow_cursor_visibility=True)
+    c.write("ก้".encode("utf-8"))
+    c.output.expect("draftYZก้".encode("utf-8"), allow_cursor_visibility=True)
+    c.write(b"\x7f")
+    c.output.expect(b"draftYZ", allow_cursor_visibility=True)
+    c.write(b"\x0fsecond")
+    c.output.expect(b"second", allow_cursor_visibility=True)
+    c.resize(32, 9)
+    c.output.expect(b"second", allow_cursor_visibility=True)
+    c.write(b"\x1b[DZ")
+    c.output.expect(b"seconZd", allow_cursor_visibility=True)
+    c.resize(80, 24)
+    c.output.expect(b"draftYZ", allow_cursor_visibility=True)
+    c.output.expect(b"seconZd", allow_cursor_visibility=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows command dialog did not restore chat and terminal state")
+
+
 def exercise_live_chat(c):
     c.output.expect(b"fixture-model", allow_wrap=True)
     c.write(b"Windows native fixture\r")
@@ -609,6 +462,32 @@ def exercise_live_chat(c):
     c.write(b"\x03")
     if c.wait(5000) != 0:
         raise AssertionError("Windows streaming chat did not exit after Ctrl+C")
+
+
+def exercise_agent_question(c):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"Windows agent question fixture\r")
+    c.output.expect(b"Agent question", allow_wrap=True)
+    c.output.expect("日本語".encode(), allow_wrap=True)
+    c.output.expect(b"Detailed name", allow_wrap=True)
+    c.write(b"\x1b[B\r")
+    c.output.expect(b"Windows question answered with Detailed name", allow_wrap=True)
+    c.output.expect(b"succeeded", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows answered question did not restore the terminal")
+
+
+def exercise_cancelled_question(c):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"Cancel Windows question fixture\r")
+    c.output.expect(b"Agent question", allow_wrap=True)
+    c.write(b"\x03")
+    c.output.expect(b"Cancelling", allow_wrap=True)
+    c.output.expect(b"Cancelled", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows cancelled question did not restore the terminal")
 
 
 def exercise_model_picker(c):
@@ -1083,9 +962,12 @@ def main():
         os.environ["LOCALAPPDATA"] = app_data
         with TemporaryDirectory(prefix="rejentt-tui-chat-workspace-") as workspace:
             run(binary, exercise_session_chat, child_args=("--chat", workspace), **native)
+            run(binary, exercise_command_dialog, child_args=("--chat", workspace), **native)
             run(binary, exercise_model_picker, child_args=("--pick-model",), **native)
             if args.cli is not None:
                 run(args.cli.resolve(strict=True), exercise_session_chat,
+                    child_args=("--chat", workspace), **native)
+                run(args.cli.resolve(strict=True), exercise_command_dialog,
                     child_args=("--chat", workspace), **native)
                 run(args.cli.resolve(strict=True), exercise_session_chat,
                     default_entrypoint=True, **native)
@@ -1117,6 +999,62 @@ def main():
                 worker.join(timeout=15)
                 if worker.is_alive() or errors or provider.request_count != 2:
                     raise AssertionError(f"Windows streaming fixture failed: {errors!r}")
+            question_workspace = Path(workspace) / "question-answer"
+            question_workspace.mkdir()
+            with OllamaFixture(
+                [
+                    ("ask_user", {
+                        "question": "Which label should be used? 日本語",
+                        "options": ["Short name", "Detailed name"],
+                    }),
+                    ("complete_task", {"result": "Windows question answered with Detailed name"}),
+                ],
+                port=11434,
+                literal_goal="Windows agent question fixture",
+                expected_streaming=True,
+                expected_messages=[(), ("Detailed name",)],
+            ) as provider:
+                errors = []
+
+                def serve_question_answer():
+                    try:
+                        provider.step(2)
+                    except Exception as error:
+                        errors.append(error)
+
+                worker = Thread(target=serve_question_answer, daemon=True)
+                worker.start()
+                run(binary, exercise_agent_question,
+                    child_args=("--chat", str(question_workspace)), **native)
+                worker.join(timeout=15)
+                if worker.is_alive() or errors:
+                    raise AssertionError(f"Windows agent question answer failed: {errors!r}")
+            cancelled_workspace = Path(workspace) / "question-cancel"
+            cancelled_workspace.mkdir()
+            with OllamaFixture(
+                [("ask_user", {
+                    "question": "Cancel this question?",
+                    "options": ["Continue", "Stop"],
+                })],
+                port=11434,
+                literal_goal="Cancel Windows question fixture",
+                expected_streaming=True,
+            ) as provider:
+                errors = []
+
+                def serve_cancelled_question():
+                    try:
+                        provider.step(1)
+                    except Exception as error:
+                        errors.append(error)
+
+                worker = Thread(target=serve_cancelled_question, daemon=True)
+                worker.start()
+                run(binary, exercise_cancelled_question,
+                    child_args=("--chat", str(cancelled_workspace)), **native)
+                worker.join(timeout=15)
+                if worker.is_alive() or errors:
+                    raise AssertionError(f"Windows agent question cancellation failed: {errors!r}")
             run(binary, exercise_restored_chat, child_args=("--chat", workspace), **native)
             denied = Path(workspace) / "denied.txt"
             with OllamaFixture([("create_file", {"path": denied.name,
@@ -1187,7 +1125,7 @@ def main():
                 raise AssertionError("cancelled Windows TUI process remained alive after session cleanup")
             if document.read_text(encoding="utf-8") != "Windows native read fixture":
                 raise AssertionError("Windows read fixture changed")
-        print("Windows ConPTY: installed chat streamed a read, restored history, denied an approval, cancelled a turn and cleaned up an authorized process")
+        print("Windows ConPTY: installed chat streamed a read, answered and cancelled agent questions, restored history, denied an approval, cancelled a turn and cleaned up an authorized process")
 
 
 if __name__ == "__main__":

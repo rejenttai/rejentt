@@ -37,7 +37,7 @@ pub(super) fn run_task_impl<F>(
     output: &mut dyn Write,
     error: &mut dyn Write,
     model_endpoint: SocketAddr,
-    host: TaskHost<'_, '_>,
+    host: TaskHost<'_, '_, '_>,
     load_configured_selection: F,
 ) -> io::Result<i32>
 where
@@ -643,6 +643,7 @@ User request:
             frontend_progress: host.frontend_usage,
             usage_snapshots: task_usage_snapshots || host.frontend_usage,
             frontend_answers: host.frontend_answers,
+            question_prompt: host.question_prompt,
             usage_route: usage_route
                 .as_ref()
                 .map(|(provider, model)| (*provider, model.as_str())),

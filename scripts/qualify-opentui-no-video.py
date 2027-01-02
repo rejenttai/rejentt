@@ -17,6 +17,29 @@ import zipfile
 
 SOURCE = "56d37916b2f37f72271c2b557e18b9221ef5dabd"
 SOURCE_SHA256 = "6adee6f3303ed61a967eef9e1774d6227c91fcbe9fe994c85f0236d4b5e16162"
+REJENTT_PATCH_SHA256 = "619ab30ade554a369be26c7658820d5769d84dbcf73e00f6d2f82f1f854b89e5"
+PATCHED_RUST_SOURCES = {
+    "opentui/src/host.rs": (
+        "2c59394d9598a9c3e7bc510e3fe4075de2a7cff6605b98facb63aaaac9df0fe1",
+        "0e0d211abe1baffef6d003694a5d7cd44b2ae073cef6b548f09fbf063a7f7d80",
+    ),
+    "opentui/src/term/mod.rs": (
+        "cc8b6cf2d4ec8889016a2b6eecd148c5fb0b8f11c437b487fe4183dd86fc350c",
+        "a907d2ace3e670735e6d66ee9ffa9dc9469e3f25fe53b65931b1ccac08680574",
+    ),
+    "opentui/src/term/unix.rs": (
+        "bf6381670faf797894db482aa445d43d2e1a0326f97d479c0d4248699447891d",
+        "9ae01fcd3832a87d1a6a8813fc2acf869e9e5b1b54a569376d05b0dd652abad8",
+    ),
+    "opentui/src/term/windows.rs": (
+        "75916054f15cbde316d8d806e1d72d5d7e7fdf70911608c48aec1531882b7e65",
+        "21e3207cb4435a5492a7948410f040d46938fa8b130b2c58faa83868837b4b8c",
+    ),
+    "opentui/src/widget/editor.rs": (
+        "be4a8a7f3032a47f561ebc25bb4feb99f957ba7a74b285182cae36a4e801b52a",
+        "9780a0c2b0fc94350d552f7e1148e7fabed1c7a5755d487755d956b8aeb771c3",
+    ),
+}
 VENDORED_ZIG_DEPS = "69281e20e77844d767d63052d2a7f4d729e18c656a4cca770deaef86463afeab"
 HEADER = "3a394e63d1dc6a8faa2a92f37c4075ab56ac1e8a04fbcbab7cd9e6f5c44569bc"
 ZIG_VERSION = "0.17.1"
@@ -142,6 +165,8 @@ def check_linkage(path, host, *, symbols=False):
 
 def verify_rust_sources(root, upstream):
     vendor = root / "vendor" / "opentui-no-video-0.9.19" / "crates"
+    patch = root / "vendor" / "patches" / "opentui-no-video-0.9.19-rejentt.patch"
+    verify(patch, REJENTT_PATCH_SHA256)
     for name in ("opentui", "opentui-sys"):
         original = upstream / "packages" / "rust" / "crates" / name
         source_files = {p.relative_to(original) for p in (original / "src").rglob("*") if p.is_file()}
@@ -149,7 +174,13 @@ def verify_rust_sources(root, upstream):
         if {p.relative_to(copied) for p in (copied / "src").rglob("*") if p.is_file()} != source_files:
             raise ValueError(f"{name}: vendored source inventory differs from upstream")
         for rel in source_files | {Path("LICENSE")}:
-            verify(copied / rel, digest(original / rel))
+            key = f"{name}/{rel.as_posix()}"
+            if key in PATCHED_RUST_SOURCES:
+                original_sha256, patched_sha256 = PATCHED_RUST_SOURCES[key]
+                verify(original / rel, original_sha256)
+                verify(copied / rel, patched_sha256)
+            else:
+                verify(copied / rel, digest(original / rel))
 
 
 def qualify_rust(root, work, stage, host):

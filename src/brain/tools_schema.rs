@@ -3,6 +3,13 @@
 use crate::tools::registry::{workspace_operations, OperationDefinition};
 use serde_json::{json, Value};
 
+// JSON Schema maxLength counts Unicode scalar values while the action parser
+// enforces UTF-8 byte budgets. Four bytes is the largest scalar encoding.
+const MAX_AGENT_QUESTION_SCHEMA_CHARS: usize =
+    crate::contracts::goal_turn::MAX_AGENT_QUESTION_BYTES / 4;
+const MAX_AGENT_QUESTION_OPTION_SCHEMA_CHARS: usize =
+    crate::contracts::goal_turn::MAX_AGENT_QUESTION_OPTION_BYTES / 4;
+
 pub(crate) fn gemini_function_declarations() -> Vec<Value> {
     tool_definitions()
         .as_array()
@@ -144,6 +151,23 @@ fn operation_tool_definition(operation: &OperationDefinition) -> Value {
 
 pub(crate) fn tool_definitions() -> Value {
     let mut tools = workspace_tool_definitions();
+    tools.push(function_tool_with_parameters(
+        "ask_user",
+        "Ask the task owner a concise question when their preference or missing information is needed. The owner may answer, dismiss the question, or be unavailable in a non-interactive host.",
+        json!({
+            "type":"object",
+            "properties":{
+                "question":{"type":"string","minLength":1,"maxLength":MAX_AGENT_QUESTION_SCHEMA_CHARS},
+                "options":{
+                    "type":"array",
+                    "items":{"type":"string","minLength":1,"maxLength":MAX_AGENT_QUESTION_OPTION_SCHEMA_CHARS},
+                    "maxItems":8
+                }
+            },
+            "required":["question"],
+            "additionalProperties":false
+        }),
+    ));
     tools.push(function_tool(
         "complete_task",
         "Finish the task with a concise result after its requested work is complete.",
@@ -184,7 +208,7 @@ pub(crate) fn function_tool_with_parameters(
 
 #[cfg(test)]
 mod tests {
-    use super::{workspace_plan_tool_definitions, workspace_tool_definitions};
+    use super::{tool_definitions, workspace_plan_tool_definitions, workspace_tool_definitions};
 
     fn has_direct_exec_tool(definitions: &[serde_json::Value]) -> bool {
         definitions.iter().any(|tool| {
@@ -198,5 +222,36 @@ mod tests {
     fn direct_action_is_advertised_for_turns_but_not_for_unhandled_plans() {
         assert!(has_direct_exec_tool(&workspace_tool_definitions()));
         assert!(!has_direct_exec_tool(&workspace_plan_tool_definitions()));
+    }
+
+    #[test]
+    fn agent_questions_are_advertised_only_to_interactive_turn_decisions() {
+        let definitions = tool_definitions();
+        let ask_user = definitions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| {
+                tool.pointer("/function/name")
+                    .and_then(|name| name.as_str())
+                    == Some("ask_user")
+            })
+            .expect("ask_user tool declaration");
+        assert_eq!(
+            ask_user.pointer("/function/parameters/properties/question/maxLength"),
+            Some(&serde_json::json!(1024))
+        );
+        assert_eq!(
+            ask_user.pointer("/function/parameters/properties/options/items/maxLength"),
+            Some(&serde_json::json!(64))
+        );
+        assert_eq!(
+            ask_user.pointer("/function/parameters/properties/options/maxItems"),
+            Some(&serde_json::json!(8))
+        );
+        assert!(!workspace_plan_tool_definitions().iter().any(|tool| tool
+            .pointer("/function/name")
+            .and_then(|name| name.as_str())
+            == Some("ask_user")));
     }
 }
