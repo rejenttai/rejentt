@@ -147,17 +147,20 @@ test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. Verify-gate tests also reject missing, extra, failed or
 unexpectedly skipped registered job results. For hosted context, the full
-automatic full-plan run on `cdf88394e382820c80eedb235246fd1cb4864a44`
-completed 37 runner jobs and consumed 180.92 runner-minutes. Its automatic
-workflow runs were Verify `53238483386`, MSRV `53238483409`, Coverage
-`53238483434`, CodeQL `53238483430`, Audit `53238483408`, and Ubuntu install
-`53238483380`; OpenTUI no-video `53238483376` was correctly skipped. The
-comparison against the next docs-only PR revision is recorded in PR #1063.
+automatic full-plan run on `668e968fef95f6b4ab63ff4ca6b24b40b2cd07ab`
+completed 37 runner jobs and consumed 193.75 runner-minutes. Its automatic
+workflow runs were Verify `53248326666`, MSRV `53248326662`, Coverage
+`53248326762`, CodeQL `53248326669`, Audit `53248326664`, and Ubuntu install
+`53248326715`; OpenTUI no-video `53248326663` was correctly skipped. A
+docs-only cross-revision run is the next hosted measurement; runner-minute
+reduction has not yet been measured.
 
-The exact-head local test results are 304 root tests passed and 46 script tests
-passed with 1 existing conditional skip. The hosted comparison above is the
-full-plan baseline, not a measured reduction. Cross-revision runner-minute
-reduction and independent exact-head review are still acceptance work.
+At this revision, `python3 -B tests/test_ci_evidence.py` passed 10 tests,
+`python3 -B -m unittest discover -s tests -p 'test_*.py'` passed 305 root
+workflow tests, and `python3 -B -m unittest discover -s scripts/tests` passed
+46 tests with 1 existing conditional skip. The Rust workspace passed
+`cargo +1.94.1 test --all-targets --locked --offline`. The hosted total above
+is a full-plan baseline, not a measured reduction.
 
 Draft runs execute automatic verification but do not grant release or manual
 native qualification authorization. Cross-revision evidence reuse, complete
